@@ -18,7 +18,8 @@
     "dev:edge": "npm run dev:mock -w @texmesh/edge",
     "dev:node": "npm run dev -w @texmesh/node",
     "dev:web": "npm run dev -w @texmesh/web",
-    "start": "npm run start -w @texmesh/node"
+    "start": "npm run start -w @texmesh/node",
+    "start:node": "npm run start -w @texmesh/node"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
