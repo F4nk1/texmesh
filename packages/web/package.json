@@ -24,6 +24,7 @@
     "@texmesh/protocol": "*",
     "bootstrap": "^5.3.7",
     "classnames": "^2.5.1",
+    "fflate": "^0.8.2",
     "lib0": "^0.2.104",
     "pdfjs-dist": "^6.2.108",
     "react": "^19.0.0",

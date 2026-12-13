@@ -29,7 +29,7 @@ export const DEFAULT_PREFS: OverleafPreferences = {
   autoCompile: false,
   autoCloseBrackets: true,
   showEditorToolbar: true,
-  showEditorTabs: false,
+  showEditorTabs: true,
   pdfDarkMode: false,
   layoutMode: 'side-by-side',
 };

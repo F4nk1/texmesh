@@ -17,7 +17,20 @@ import {
 import { extractBibKeys, extractLatexLabels, extractLatexOutline } from '@texmesh/latex-core';
 import { EdgeApi, NodeApi } from '../../net/api.js';
 import { ProjectSession, type SessionConnState } from '../../net/project-session.js';
+import {
+  buildClientZipBlob,
+  isTextProjectPath,
+  parseZipClient,
+} from '../../net/zip-client.js';
 import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
+import {
+  ConfirmModal,
+  FloatingToastStack,
+  InputModal,
+  UploadZipModal,
+  type NoticeVariant,
+  type ToastItem,
+} from '../../overleaf/Notifications.js';
 import type { IdeLayoutMode, OverleafPreferences } from '../../overleaf/preferences.js';
 import { FileTree } from '../sidebar/FileTree.js';
 import { OutlinePanel } from '../sidebar/OutlinePanel.js';
@@ -25,6 +38,8 @@ import { ProjectSearchPanel } from '../sidebar/ProjectSearchPanel.js';
 import { LatexEditor, type LatexEditorHandle } from '../editor/LatexEditor.js';
 import { PdfViewer } from '../pdf/PdfViewer.js';
 import { CommentsPanel } from '../panels/CommentsPanel.js';
+import { ChatPanel, type ProjectChatMessage } from '../panels/ChatPanel.js';
+import { CommandPaletteModal, type PaletteAction } from '../panels/CommandPaletteModal.js';
 import { HistoryPanel } from '../panels/HistoryPanel.js';
 import { ShareModal } from '../panels/ShareModal.js';
 import { AboutLegalModal, HotkeysModal, SettingsModal, WordCountModal } from '../panels/IdeModals.js';
@@ -40,7 +55,7 @@ export interface IdeWorkspaceProps {
   onBack: () => void;
 }
 
-type RailTab = 'file-tree' | 'search' | 'review';
+type RailTab = 'file-tree' | 'search' | 'review' | 'chat';
 type OpenMenu = null | 'file' | 'edit' | 'insert' | 'view' | 'format' | 'help' | 'layout';
 
 const PEER_COLORS = ['#158954', '#3470a8', '#c3092b', '#ad8500', '#438e88', '#6f42c1'];
@@ -63,6 +78,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
   const [leaderInfo, setLeaderInfo] = useState<LeaderInfo | null>(null);
 
   const [files, setFiles] = useState<ProjectManifestEntry[]>([]);
+  const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [activeFile, setActiveFile] = useState<ProjectManifestEntry | null>(null);
   const [activeYText, setActiveYText] = useState<Y.Text | null>(null);
   const [activeSourceText, setActiveSourceText] = useState<string>('');
@@ -85,20 +101,59 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
   const [showHotkeys, setShowHotkeys] = useState(false);
   const [showWordCount, setShowWordCount] = useState(false);
   const [showLegal, setShowLegal] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [showUploadZipModal, setShowUploadZipModal] = useState(false);
+
+  // Overleaf-style native modals (zero window.prompt / window.confirm)
+  const [showNewFileModal, setShowNewFileModal] = useState(false);
+  const [renameFileTarget, setRenameFileTarget] = useState<ProjectManifestEntry | null>(null);
+  const [deleteFileTarget, setDeleteFileTarget] = useState<ProjectManifestEntry | null>(null);
 
   const [comments, setComments] = useState<CommentThread[]>([]);
+  const [chatMessages, setChatMessages] = useState<ProjectChatMessage[]>([]);
+  const [unreadChat, setUnreadChat] = useState(0);
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([]);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const sessionRef = useRef<ProjectSession | null>(null);
   const editorRef = useRef<LatexEditorHandle>(null);
   const autoCompileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const railTabRef = useRef(railTab);
+  railTabRef.current = railTab;
+  const railOpenRef = useRef(railOpen);
+  railOpenRef.current = railOpen;
 
   const canEdit = canEditRole(project.role);
+
+  const pushToast = useCallback((variant: NoticeVariant, message: string, title?: string) => {
+    const id = `toast_${crypto.randomUUID().slice(0, 8)}`;
+    setToasts((cur) => [...cur, { id, variant, message, title }]);
+    setTimeout(() => {
+      setToasts((cur) => cur.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const selectFile = useCallback((entry: ProjectManifestEntry) => {
+    setActiveFile(entry);
+    setOpenTabIds((prev) => (prev.includes(entry.fileId) ? prev : [...prev, entry.fileId]));
+  }, []);
+
+  // Global keyboard shortcut: Ctrl+Shift+P / F1 for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') || e.key === 'F1') {
+        e.preventDefault();
+        setShowCommandPalette((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     let session: ProjectSession | null = null;
+    let prevChatCount = 0;
 
     const init = async () => {
       let pTok = userToken;
@@ -145,17 +200,36 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
             session.openDoc(f.docId);
           }
         }
+        setOpenTabIds((prev) => prev.filter((id) => list.some((f) => f.fileId === id)));
         setActiveFile((prev) => {
           if (prev && list.some((f) => f.fileId === prev.fileId)) {
             return list.find((f) => f.fileId === prev.fileId) ?? prev;
           }
-          return list.find((f) => f.path === mainFile) ?? list.find((f) => f.kind === 'doc') ?? list[0] ?? null;
+          const next =
+            list.find((f) => f.path === mainFile) ??
+            list.find((f) => f.kind === 'doc') ??
+            list[0] ??
+            null;
+          if (next) {
+            setOpenTabIds((tabs) => (tabs.includes(next.fileId) ? tabs : [...tabs, next.fileId]));
+          }
+          return next;
         });
       };
 
       const refreshComments = () => {
         if (!session) return;
         setComments(session.getCommentsArray().toArray());
+      };
+
+      const refreshChat = () => {
+        if (!session) return;
+        const msgs = session.getChatArray().toArray();
+        if (msgs.length > prevChatCount && !(railOpenRef.current && railTabRef.current === 'chat')) {
+          setUnreadChat((n) => n + (msgs.length - prevChatCount));
+        }
+        prevChatCount = msgs.length;
+        setChatMessages(msgs);
       };
 
       const refreshPeers = () => {
@@ -170,11 +244,13 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
 
       session.getFilesMap().observe(refreshFiles);
       session.getCommentsArray().observe(refreshComments);
+      session.getChatArray().observe(refreshChat);
       session.awareness.on('change', refreshPeers);
 
       await session.connect();
       refreshFiles();
       refreshComments();
+      refreshChat();
       refreshPeers();
 
       const nodeUrl = session.getActiveNodeUrl();
@@ -242,15 +318,18 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
     return Array.from(all);
   }, []);
 
-  const showToastMsg = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500);
-  };
-
   const handleCompile = useCallback(
     async (forceFull = false) => {
-      if (!canEdit || !activeNodeUrl || !projectToken) {
-        showToastMsg('No compile node connected right now');
+      if (!canEdit) {
+        pushToast('warning', 'Read-only access: you cannot compile this project.');
+        return;
+      }
+      if (!activeNodeUrl || !projectToken) {
+        pushToast(
+          'warning',
+          'No compile node is currently online. Start a TeXMesh node (npm run start:node) to compile PDFs.',
+          'Offline mode'
+        );
         return;
       }
       setCompiling(true);
@@ -261,13 +340,16 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
           forceFull,
         });
         setCompileResult(res);
+        if (res.status === 'error') {
+          pushToast('error', 'Compilation finished with errors. Open Logs to inspect details.');
+        }
       } catch (err) {
-        showToastMsg(err instanceof Error ? err.message : 'Compile failed');
+        pushToast('error', err instanceof Error ? err.message : 'Compilation failed');
       } finally {
         setCompiling(false);
       }
     },
-    [canEdit, activeNodeUrl, projectToken, project.id, mainFile, compiler]
+    [canEdit, activeNodeUrl, projectToken, project.id, mainFile, compiler, pushToast]
   );
 
   const handleContentChange = useCallback(
@@ -297,7 +379,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
         setSynctexBox(boxes[0]);
         setTimeout(() => setSynctexBox(null), 3500);
       } else {
-        showToastMsg('No SyncTeX match for this line');
+        pushToast('info', 'No SyncTeX match for this line.');
       }
     } catch {}
   };
@@ -322,12 +404,120 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
       const clean = targetFile.replace(/^\.\//, '');
       const match = files.find((f) => f.path === clean || f.path.endsWith('/' + clean));
       if (match && match.fileId !== activeFile?.fileId) {
-        setActiveFile(match);
+        selectFile(match);
         setTimeout(() => editorRef.current?.jumpToLine(line), 80);
         return;
       }
     }
     editorRef.current?.jumpToLine(line);
+  };
+
+  const handleUploadSingleFile = async (file: File) => {
+    const session = sessionRef.current;
+    if (!session) return;
+
+    if (isTextProjectPath(file.name)) {
+      const text = await file.text();
+      const entry = session.upsertDocFile(file.name, text);
+      selectFile(entry);
+      pushToast('success', `Uploaded "${file.name}".`);
+      return;
+    }
+
+    if (!activeNodeUrl || !projectToken) {
+      pushToast(
+        'warning',
+        `Cannot upload binary "${file.name}" while offline. Start or connect to a TeXMesh node first.`
+      );
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const { hash, size } = await NodeApi.uploadBlob(activeNodeUrl, projectToken, bytes);
+      const entry = session.addBlobFile(
+        `assets/${file.name}`,
+        hash,
+        size,
+        file.type || 'application/octet-stream'
+      );
+      selectFile(entry);
+      pushToast('success', `Uploaded binary asset "assets/${file.name}".`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : `Failed to upload ${file.name}`);
+    }
+  };
+
+  const handleImportZipInIde = async (file: File) => {
+    const session = sessionRef.current;
+    if (!session) return;
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const parsed = parseZipClient(bytes);
+
+    if (activeNodeUrl && projectToken) {
+      try {
+        const res = await NodeApi.importZip(activeNodeUrl, projectToken, project.id, bytes);
+        if (res.detectedMainFile) {
+          setMainFile(res.detectedMainFile);
+          void EdgeApi.updateProject(edgeUrl, userToken, project.id, {
+            mainFile: res.detectedMainFile,
+          }).catch(() => {});
+        }
+        setShowUploadZipModal(false);
+        pushToast(
+          'success',
+          `Imported ${res.importedDocs} text files and ${res.importedBlobs} binary assets from ZIP.`
+        );
+        return;
+      } catch (err) {
+        pushToast(
+          'warning',
+          `Node import failed (${err instanceof Error ? err.message : 'error'}). Importing text files locally.`
+        );
+      }
+    }
+
+    // Offline-first fallback: import directly into active Yjs session!
+    for (const [path, content] of Object.entries(parsed.docs)) {
+      session.upsertDocFile(path, content);
+    }
+    if (parsed.detectedMainFile) {
+      setMainFile(parsed.detectedMainFile);
+      void EdgeApi.updateProject(edgeUrl, userToken, project.id, {
+        mainFile: parsed.detectedMainFile,
+      }).catch(() => {});
+    }
+    setShowUploadZipModal(false);
+    const docCount = Object.keys(parsed.docs).length;
+    const blobCount = parsed.blobs.length;
+    pushToast(
+      blobCount > 0 ? 'warning' : 'success',
+      blobCount > 0
+        ? `Imported ${docCount} text files locally. ${blobCount} binary files need a connected node.`
+        : `Imported ${docCount} files from ZIP.`
+    );
+  };
+
+  const handleDownloadSourceZip = () => {
+    if (activeNodeUrl && projectToken) {
+      window.open(NodeApi.exportZipUrl(activeNodeUrl, projectToken, project.id), '_blank', 'noopener');
+      return;
+    }
+    // Offline client-side ZIP export via fflate
+    const session = sessionRef.current;
+    if (!session) return;
+    for (const f of session.listFiles()) {
+      if (f.kind === 'doc' && f.docId) session.openDoc(f.docId);
+    }
+    const docs = session.getOpenDocsTextMap();
+    const blob = buildClientZipBlob(docs);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${projectName.replace(/[^a-z0-9-_]+/gi, '_') || 'project'}.zip`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    pushToast('success', 'Exported local source files as .zip.');
   };
 
   const loadSnapshots = async () => {
@@ -344,6 +534,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
     } else {
       setRailTab(tab);
       setRailOpen(true);
+      if (tab === 'chat') setUnreadChat(0);
     }
   };
 
@@ -356,8 +547,10 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
     }
     try {
       await EdgeApi.updateProject(edgeUrl, userToken, project.id, { name: trimmed });
+      pushToast('success', `Renamed project to "${trimmed}".`);
     } catch {
       setProjectName(project.name);
+      pushToast('error', 'Unable to rename project.');
     }
   };
 
@@ -366,11 +559,11 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
       ? NodeApi.blobUrl(activeNodeUrl, projectToken, compileResult.pdfBlobHash, 'application/pdf')
       : null;
 
-  const exportZipUrl =
-    activeNodeUrl && projectToken ? NodeApi.exportZipUrl(activeNodeUrl, projectToken, project.id) : null;
-
   const unresolvedCommentsCount = comments.filter((c) => !c.resolved).length;
   const texFiles = files.filter((f) => f.kind === 'doc' && f.path.toLowerCase().endsWith('.tex'));
+  const openTabEntries = openTabIds
+    .map((id) => files.find((f) => f.fileId === id))
+    .filter((f): f is ProjectManifestEntry => Boolean(f));
 
   const setLayoutMode = (mode: IdeLayoutMode) => {
     onUpdatePrefs({ layoutMode: mode });
@@ -390,6 +583,132 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
     });
   };
 
+  const closeTab = (fileId: string) => {
+    setOpenTabIds((prev) => {
+      const next = prev.filter((id) => id !== fileId);
+      if (activeFile?.fileId === fileId) {
+        const fallbackId = next[next.length - 1];
+        const fallback = files.find((f) => f.fileId === fallbackId) ?? null;
+        setActiveFile(fallback);
+      }
+      return next;
+    });
+  };
+
+  // Command Palette actions (commands + quick file switcher)
+  const paletteActions = useMemo<PaletteAction[]>(() => {
+    const cmds: PaletteAction[] = [
+      {
+        id: 'cmd-compile',
+        label: 'Recompile PDF',
+        category: 'Command',
+        shortcut: 'Ctrl+Enter',
+        icon: 'refresh',
+        run: () => void handleCompile(false),
+      },
+      {
+        id: 'cmd-compile-full',
+        label: 'Recompile from scratch',
+        category: 'Command',
+        icon: 'restart_alt',
+        run: () => void handleCompile(true),
+      },
+      {
+        id: 'cmd-new-file',
+        label: 'New file',
+        category: 'Command',
+        icon: 'note_add',
+        run: () => setShowNewFileModal(true),
+      },
+      {
+        id: 'cmd-upload-zip',
+        label: 'Import project ZIP',
+        category: 'Command',
+        icon: 'folder_zip',
+        run: () => setShowUploadZipModal(true),
+      },
+      {
+        id: 'cmd-export-zip',
+        label: 'Download Source (.zip)',
+        category: 'Command',
+        icon: 'download',
+        run: handleDownloadSourceZip,
+      },
+      {
+        id: 'cmd-logs',
+        label: 'Toggle Logs & Output',
+        category: 'Command',
+        icon: 'article',
+        run: () => setShowLogs((v) => !v),
+      },
+      {
+        id: 'cmd-search',
+        label: 'Search across project',
+        category: 'Command',
+        icon: 'search',
+        run: () => {
+          setRailTab('search');
+          setRailOpen(true);
+        },
+      },
+      {
+        id: 'cmd-chat',
+        label: 'Open project chat',
+        category: 'Command',
+        icon: 'forum',
+        run: () => {
+          setRailTab('chat');
+          setRailOpen(true);
+          setUnreadChat(0);
+        },
+      },
+      {
+        id: 'cmd-word-count',
+        label: 'Word count',
+        category: 'Command',
+        icon: 'functions',
+        run: () => setShowWordCount(true),
+      },
+      {
+        id: 'cmd-history',
+        label: 'Toggle Version History',
+        category: 'Command',
+        icon: 'history',
+        run: () => {
+          setShowHistory((v) => {
+            const next = !v;
+            if (next) void loadSnapshots();
+            return next;
+          });
+        },
+      },
+      {
+        id: 'cmd-settings',
+        label: 'Open Settings',
+        category: 'Command',
+        icon: 'settings',
+        run: () => setShowSettings(true),
+      },
+      {
+        id: 'cmd-theme',
+        label: `Switch to ${prefs.overallTheme === 'light' ? 'Dark' : 'Light'} theme`,
+        category: 'Command',
+        icon: prefs.overallTheme === 'light' ? 'dark_mode' : 'light_mode',
+        run: toggleOverallTheme,
+      },
+    ];
+
+    const fileItems: PaletteAction[] = files.map((f) => ({
+      id: `file-${f.fileId}`,
+      label: f.path,
+      category: 'File',
+      icon: f.kind === 'blob' ? 'image' : 'description',
+      run: () => selectFile(f),
+    }));
+
+    return [...cmds, ...fileItems];
+  }, [files, handleCompile, prefs.overallTheme, selectFile]);
+
   return (
     <div className="ide-redesign-main">
       {openMenu && <div className="ol-dropdown-backdrop" onClick={() => setOpenMenu(null)} />}
@@ -397,7 +716,6 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
       {/* Authentic Overleaf Redesign Top Toolbar (40px) */}
       <nav className="ide-redesign-toolbar" aria-label="Project toolbar">
         <div className="ide-redesign-toolbar-menu align-items-center">
-          {/* Home button with Overleaf O icon -> switches to Home icon on hover */}
           <div className="ide-redesign-toolbar-logos">
             <div className="ide-redesign-toolbar-home-button">
               <button
@@ -412,7 +730,6 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
             </div>
           </div>
 
-          {/* Overleaf Top Menu Bar: File | Edit | Insert | View | Format | Help */}
           <div className="ide-redesign-toolbar-menu-bar align-items-center">
             {/* FILE */}
             <div className="dropdown position-relative">
@@ -424,7 +741,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                 File
               </button>
               {openMenu === 'file' && (
-                <ul className="dropdown-menu show" style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '210px' }}>
+                <ul className="dropdown-menu show" style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '220px' }}>
                   <li>
                     <button
                       type="button"
@@ -432,14 +749,23 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       disabled={!canEdit}
                       onClick={() => {
                         setOpenMenu(null);
-                        const name = window.prompt('New file path:', 'sections/new.tex');
-                        if (name?.trim()) {
-                          const entry = sessionRef.current?.createDocFile(name.trim(), '');
-                          if (entry) setActiveFile(entry);
-                        }
+                        setShowNewFileModal(true);
                       }}
                     >
                       New file
+                    </button>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item"
+                      disabled={!canEdit}
+                      onClick={() => {
+                        setOpenMenu(null);
+                        setShowUploadZipModal(true);
+                      }}
+                    >
+                      Import ZIP archive
                     </button>
                   </li>
                   <li>
@@ -476,17 +802,18 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                   <li>
                     <h6 className="dropdown-header">Download</h6>
                   </li>
-                  {exportZipUrl && (
-                    <li>
-                      <a
-                        className="dropdown-item"
-                        href={exportZipUrl}
-                        onClick={() => setOpenMenu(null)}
-                      >
-                        Source (.zip)
-                      </a>
-                    </li>
-                  )}
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        handleDownloadSourceZip();
+                      }}
+                    >
+                      Source (.zip)
+                    </button>
+                  </li>
                   <li>
                     {pdfUrl ? (
                       <a
@@ -619,7 +946,11 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       disabled={!canEdit}
                       onClick={() => {
                         setOpenMenu(null);
-                        editorRef.current?.insertSnippet('\n\\begin{equation}\n  ', '\n\\end{equation}\n', 'E = mc^2');
+                        editorRef.current?.insertSnippet(
+                          '\n\\begin{equation}\n  ',
+                          '\n\\end{equation}\n',
+                          'E = mc^2'
+                        );
                       }}
                     >
                       Display equation
@@ -681,7 +1012,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                 View
               </button>
               {openMenu === 'view' && (
-                <ul className="dropdown-menu show" style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '210px' }}>
+                <ul className="dropdown-menu show" style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '220px' }}>
                   <li>
                     <h6 className="dropdown-header">Layout</h6>
                   </li>
@@ -713,6 +1044,21 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       type="button"
                       className="dropdown-item d-flex justify-content-between align-items-center"
                       onClick={() => {
+                        onUpdatePrefs({ showEditorTabs: !prefs.showEditorTabs });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span>Show editor tabs</span>
+                      {prefs.showEditorTabs && (
+                        <MaterialIcon type="check" style={{ fontSize: '16px' }} />
+                      )}
+                    </button>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item d-flex justify-content-between align-items-center"
+                      onClick={() => {
                         onUpdatePrefs({ showEditorToolbar: !prefs.showEditorToolbar });
                         setOpenMenu(null);
                       }}
@@ -736,6 +1082,22 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       {prefs.overallTheme === 'dark' && (
                         <MaterialIcon type="check" style={{ fontSize: '16px' }} />
                       )}
+                    </button>
+                  </li>
+                  <li>
+                    <hr className="dropdown-divider" />
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item d-flex justify-content-between align-items-center"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        setShowCommandPalette(true);
+                      }}
+                    >
+                      <span>Command palette</span>
+                      <kbd style={{ fontSize: '10px' }}>Ctrl+Shift+P</kbd>
                     </button>
                   </li>
                 </ul>
@@ -867,7 +1229,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
           </div>
         </div>
 
-        {/* Center Project Name (Editable like Overleaf) */}
+        {/* Center Project Name */}
         <div className="d-flex align-items-center justify-content-center min-w-0 flex-grow-1 px-2">
           {editingTitle && canEdit ? (
             <input
@@ -897,7 +1259,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
           )}
         </div>
 
-        {/* Right Actions: Node/Offline Status, Online Users, History, Layout, Share */}
+        {/* Right Actions */}
         <div className="ide-redesign-toolbar-actions-wrapper">
           <div
             className="ide-redesign-toolbar-offline-indicator d-none d-md-flex"
@@ -939,7 +1301,6 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
             </span>
           </div>
 
-          {/* Overleaf Online Users circles */}
           {onlinePeers.length > 0 && (
             <div className="online-users-row d-none d-sm-flex" aria-label="Online collaborators">
               {onlinePeers.slice(0, 5).map((peer, idx) => (
@@ -960,6 +1321,15 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
           )}
 
           <div className="ide-redesign-toolbar-actions align-items-center">
+            <button
+              type="button"
+              className="btn ide-redesign-toolbar-button-subdued ide-redesign-toolbar-button-icon"
+              title="Command palette (Ctrl+Shift+P)"
+              onClick={() => setShowCommandPalette(true)}
+            >
+              <MaterialIcon type="terminal" />
+            </button>
+
             <button
               type="button"
               className="btn ide-redesign-toolbar-button-subdued ide-redesign-toolbar-button-icon"
@@ -993,42 +1363,26 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                   <li>
                     <h6 className="dropdown-header">Layout</h6>
                   </li>
-                  <li>
-                    <button
-                      type="button"
-                      className="dropdown-item d-flex justify-content-between align-items-center"
-                      onClick={() => setLayoutMode('side-by-side')}
-                    >
-                      <span>Editor & PDF</span>
-                      {prefs.layoutMode === 'side-by-side' && (
-                        <MaterialIcon type="check" style={{ fontSize: '16px' }} />
-                      )}
-                    </button>
-                  </li>
-                  <li>
-                    <button
-                      type="button"
-                      className="dropdown-item d-flex justify-content-between align-items-center"
-                      onClick={() => setLayoutMode('editor-only')}
-                    >
-                      <span>Editor only</span>
-                      {prefs.layoutMode === 'editor-only' && (
-                        <MaterialIcon type="check" style={{ fontSize: '16px' }} />
-                      )}
-                    </button>
-                  </li>
-                  <li>
-                    <button
-                      type="button"
-                      className="dropdown-item d-flex justify-content-between align-items-center"
-                      onClick={() => setLayoutMode('pdf-only')}
-                    >
-                      <span>PDF only</span>
-                      {prefs.layoutMode === 'pdf-only' && (
-                        <MaterialIcon type="check" style={{ fontSize: '16px' }} />
-                      )}
-                    </button>
-                  </li>
+                  {(
+                    [
+                      ['side-by-side', 'Editor & PDF'],
+                      ['editor-only', 'Editor only'],
+                      ['pdf-only', 'PDF only'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <li key={mode}>
+                      <button
+                        type="button"
+                        className="dropdown-item d-flex justify-content-between align-items-center"
+                        onClick={() => setLayoutMode(mode)}
+                      >
+                        <span>{label}</span>
+                        {prefs.layoutMode === mode && (
+                          <MaterialIcon type="check" style={{ fontSize: '16px' }} />
+                        )}
+                      </button>
+                    </li>
+                  ))}
                 </ul>
               )}
             </div>
@@ -1046,21 +1400,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
         </div>
       </nav>
 
-      {/* Toast notification banner */}
-      {toast && (
-        <div
-          className="px-3 py-1 text-center small border-bottom"
-          style={{
-            backgroundColor: 'var(--bg-secondary-themed)',
-            borderColor: 'var(--border-divider-themed)',
-            color: 'var(--content-primary-themed)',
-          }}
-        >
-          {toast}
-        </div>
-      )}
-
-      {/* Authentic Overleaf IDE Body: Left Rail + Resizable Panels */}
+      {/* Authentic Overleaf IDE Body */}
       <div className="ide-redesign-body">
         {/* Left Vertical 40px Icon Rail */}
         <nav className="ide-rail" aria-label="Sidebar">
@@ -1101,13 +1441,27 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                   <span className="badge text-bg-primary">{unresolvedCommentsCount}</span>
                 )}
               </button>
+
+              <button
+                type="button"
+                className={classNames('ide-rail-tab-button ide-rail-tab-link', {
+                  'open-rail': railOpen && railTab === 'chat',
+                })}
+                title="Project chat"
+                onClick={() => toggleRailTab('chat')}
+              >
+                <MaterialIcon type="forum" className="ide-rail-tab-link-icon" />
+                {unreadChat > 0 && <span className="badge text-bg-danger">{unreadChat}</span>}
+              </button>
             </div>
 
             <div className="d-flex flex-column gap-1">
               <button
                 type="button"
                 className="ide-rail-tab-button ide-rail-tab-link"
-                title={prefs.overallTheme === 'light' ? 'Switch to Dark theme' : 'Switch to Light theme'}
+                title={
+                  prefs.overallTheme === 'light' ? 'Switch to Dark theme' : 'Switch to Light theme'
+                }
                 onClick={toggleOverallTheme}
               >
                 <MaterialIcon
@@ -1137,7 +1491,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
           </div>
         </nav>
 
-        {/* Main Resizable Panels (Rail Drawer + Editor + SyncTeX Splitter + PDF) */}
+        {/* Main Resizable Panels */}
         <div className="flex-grow-1 min-w-0 h-100 d-flex">
           <PanelGroup direction="horizontal" className="panel-group-full">
             {railOpen && (
@@ -1152,55 +1506,22 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                             activeFileId={activeFile?.fileId ?? null}
                             mainFile={mainFile}
                             canEdit={canEdit}
-                            onSelect={setActiveFile}
+                            onSelect={selectFile}
                             onCreateFile={(filePath) => {
                               const entry = sessionRef.current?.createDocFile(filePath, '');
-                              if (entry) setActiveFile(entry);
+                              if (entry) selectFile(entry);
                             }}
-                            onUploadBlob={async (file) => {
-                              if (!activeNodeUrl || !projectToken || !sessionRef.current) {
-                                showToastMsg('Connect to a node to upload binary files');
-                                return;
-                              }
-                              const bytes = new Uint8Array(await file.arrayBuffer());
-                              const { hash, size } = await NodeApi.uploadBlob(
-                                activeNodeUrl,
-                                projectToken,
-                                bytes
-                              );
-                              const entry = sessionRef.current.addBlobFile(
-                                `assets/${file.name}`,
-                                hash,
-                                size,
-                                file.type || 'application/octet-stream'
-                              );
-                              setActiveFile(entry);
-                            }}
-                            onImportZip={async (file) => {
-                              if (!activeNodeUrl || !projectToken) {
-                                showToastMsg('Connect to a node to import ZIP');
-                                return;
-                              }
-                              const bytes = new Uint8Array(await file.arrayBuffer());
-                              await NodeApi.importZip(activeNodeUrl, projectToken, project.id, bytes);
-                              showToastMsg('ZIP imported into project');
-                            }}
-                            onRename={(entry) => {
-                              const next = window.prompt('Rename file path:', entry.path);
-                              if (next && next.trim()) {
-                                sessionRef.current?.renameFile(entry.fileId, next.trim());
-                              }
-                            }}
-                            onDelete={(entry) => {
-                              if (window.confirm(`Delete "${entry.path}"?`)) {
-                                sessionRef.current?.deleteFile(entry.fileId);
-                              }
-                            }}
+                            onUploadFile={handleUploadSingleFile}
+                            onOpenZipUpload={() => setShowUploadZipModal(true)}
+                            onImportZip={handleImportZipInIde}
+                            onRename={(entry) => setRenameFileTarget(entry)}
+                            onDelete={(entry) => setDeleteFileTarget(entry)}
                             onSetMainFile={(nextMain) => {
                               setMainFile(nextMain);
                               void EdgeApi.updateProject(edgeUrl, userToken, project.id, {
                                 mainFile: nextMain,
                               }).catch(() => {});
+                              pushToast('success', `Main document set to "${nextMain}".`);
                             }}
                           />
                         </Panel>
@@ -1281,10 +1602,28 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       onJumpToOffset={(docId, offset) => {
                         const targetEntry = files.find((f) => f.docId === docId);
                         if (targetEntry && targetEntry.fileId !== activeFile?.fileId) {
-                          setActiveFile(targetEntry);
+                          selectFile(targetEntry);
                         }
                         const line = activeSourceText.slice(0, offset).split('\n').length;
                         setTimeout(() => editorRef.current?.jumpToLine(line), 60);
+                      }}
+                    />
+                  )}
+
+                  {railTab === 'chat' && (
+                    <ChatPanel
+                      messages={chatMessages}
+                      currentUserId={user.id}
+                      onSendMessage={(body) => {
+                        sessionRef.current?.getChatArray().push([
+                          {
+                            id: `chat_${crypto.randomUUID().slice(0, 8)}`,
+                            authorId: user.id,
+                            authorAlias: user.alias,
+                            body,
+                            createdAt: Date.now(),
+                          },
+                        ]);
                       }}
                     />
                   )}
@@ -1293,7 +1632,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
               </>
             )}
 
-            {/* Editor Panel */}
+            {/* Editor Panel with Authentic Overleaf Editor Tabs */}
             {prefs.layoutMode !== 'pdf-only' && (
               <Panel
                 defaultSize={prefs.layoutMode === 'editor-only' ? 81 : 43}
@@ -1302,6 +1641,71 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                 order={2}
               >
                 <div className="ide-redesign-editor-container">
+                  {/* Overleaf Editor Tabs Row */}
+                  {prefs.showEditorTabs && openTabEntries.length > 0 && (
+                    <div
+                      className="d-flex align-items-center overflow-auto border-bottom px-1"
+                      role="tablist"
+                      style={{
+                        height: '32px',
+                        flexShrink: 0,
+                        backgroundColor: 'var(--bg-secondary-themed)',
+                        borderColor: 'var(--border-divider-themed)',
+                        gap: '2px',
+                      }}
+                    >
+                      {openTabEntries.map((tab) => {
+                        const selected = tab.fileId === activeFile?.fileId;
+                        const shortName = tab.path.split('/').pop() ?? tab.path;
+                        return (
+                          <div
+                            key={tab.fileId}
+                            role="tab"
+                            aria-selected={selected}
+                            title={tab.path}
+                            className="d-inline-flex align-items-center gap-1 px-2 rounded-top small"
+                            style={{
+                              height: '28px',
+                              marginTop: '4px',
+                              cursor: 'pointer',
+                              whiteSpace: 'nowrap',
+                              fontSize: '12px',
+                              backgroundColor: selected ? 'var(--bg-primary-themed)' : 'transparent',
+                              color: selected
+                                ? 'var(--content-primary-themed)'
+                                : 'var(--content-secondary-themed)',
+                              borderTop: selected
+                                ? '2px solid var(--green-60)'
+                                : '2px solid transparent',
+                              fontWeight: selected ? 600 : 400,
+                            }}
+                            onClick={() => selectFile(tab)}
+                          >
+                            <MaterialIcon
+                              type={tab.kind === 'blob' ? 'image' : 'description'}
+                              style={{ fontSize: '14px' }}
+                            />
+                            <span>{shortName}</span>
+                            {openTabEntries.length > 1 && (
+                              <button
+                                type="button"
+                                className="btn btn-sm p-0 border-0 bg-transparent d-inline-flex align-items-center ms-1"
+                                style={{ color: 'inherit', opacity: 0.7 }}
+                                aria-label={`Close ${shortName}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  closeTab(tab.fileId);
+                                }}
+                              >
+                                <MaterialIcon type="close" style={{ fontSize: '14px' }} />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {activeFile?.kind === 'blob' && activeFile.blobHash && activeNodeUrl && projectToken ? (
                     <div className="h-100 d-flex flex-column align-items-center justify-content-center p-4 gap-3">
                       <div className="small font-monospace text-muted">{activeFile.path}</div>
@@ -1350,8 +1754,26 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       }}
                     />
                   ) : (
-                    <div className="h-100 d-flex align-items-center justify-content-center text-muted small">
-                      Select or create a file in the file tree.
+                    <div className="h-100 d-flex flex-column align-items-center justify-content-center text-muted small gap-2 p-4">
+                      <p className="mb-1">Select a file from the tree, create a new file, or import a ZIP.</p>
+                      {canEdit && (
+                        <div className="d-flex gap-2">
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => setShowNewFileModal(true)}
+                          >
+                            New file
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-outline-secondary btn-sm"
+                            onClick={() => setShowUploadZipModal(true)}
+                          >
+                            Import .zip
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1381,7 +1803,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                     title="Double-click on the PDF to jump to LaTeX code"
                     onClick={(e) => {
                       e.stopPropagation();
-                      showToastMsg('Tip: Double-click anywhere on the PDF to jump to that line in code');
+                      pushToast('info', 'Double-click anywhere on the PDF to jump to that line in LaTeX.');
                     }}
                   >
                     <MaterialIcon type="arrow_left_alt" />
@@ -1419,21 +1841,24 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
             )}
           </PanelGroup>
 
-          {/* Optional History Side Drawer */}
           {showHistory && (
             <HistoryPanel
               snapshots={snapshots}
               canEdit={canEdit}
               loading={!activeNodeUrl}
               onCreateSnapshot={async (label) => {
-                if (!activeNodeUrl || !projectToken) return;
+                if (!activeNodeUrl || !projectToken) {
+                  pushToast('warning', 'Connect to a node to save version snapshots.');
+                  return;
+                }
                 await NodeApi.createSnapshot(activeNodeUrl, projectToken, project.id, label);
                 await loadSnapshots();
+                pushToast('success', `Saved version "${label}".`);
               }}
               onRestoreSnapshot={async (snapId) => {
                 if (!activeNodeUrl || !projectToken) return;
                 await NodeApi.restoreSnapshot(activeNodeUrl, projectToken, project.id, snapId);
-                showToastMsg('Snapshot restored in real time');
+                pushToast('success', 'Snapshot restored in real time.');
               }}
               onClose={() => setShowHistory(false)}
             />
@@ -1441,7 +1866,71 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
         </div>
       </div>
 
-      {/* Overleaf Authentic Modals */}
+      {/* Overleaf Authentic Modals (Zero window.prompt / window.confirm) */}
+      {showNewFileModal && (
+        <InputModal
+          title="New File"
+          label="File path"
+          initialValue="sections/intro.tex"
+          placeholder="sections/intro.tex"
+          confirmLabel="Create"
+          onCancel={() => setShowNewFileModal(false)}
+          onSubmit={(filePath) => {
+            const entry = sessionRef.current?.createDocFile(filePath, '');
+            if (entry) selectFile(entry);
+            setShowNewFileModal(false);
+          }}
+        />
+      )}
+
+      {renameFileTarget && (
+        <InputModal
+          title="Rename File"
+          label="New file path"
+          initialValue={renameFileTarget.path}
+          confirmLabel="Rename"
+          onCancel={() => setRenameFileTarget(null)}
+          onSubmit={(nextPath) => {
+            sessionRef.current?.renameFile(renameFileTarget.fileId, nextPath);
+            setRenameFileTarget(null);
+            pushToast('success', `Renamed to "${nextPath}".`);
+          }}
+        />
+      )}
+
+      {deleteFileTarget && (
+        <ConfirmModal
+          title="Delete File"
+          body={`Delete "${deleteFileTarget.path}" from this project?`}
+          confirmLabel="Delete"
+          danger
+          onCancel={() => setDeleteFileTarget(null)}
+          onConfirm={() => {
+            const target = deleteFileTarget;
+            sessionRef.current?.deleteFile(target.fileId);
+            closeTab(target.fileId);
+            setDeleteFileTarget(null);
+            pushToast('info', `Deleted "${target.path}".`);
+          }}
+        />
+      )}
+
+      {showUploadZipModal && (
+        <UploadZipModal
+          title="Import Project ZIP"
+          description="Drop a .zip archive to import its LaTeX files and assets into this project. Existing files with the same path will be updated cleanly."
+          onUpload={handleImportZipInIde}
+          onClose={() => setShowUploadZipModal(false)}
+        />
+      )}
+
+      {showCommandPalette && (
+        <CommandPaletteModal
+          actions={paletteActions}
+          onClose={() => setShowCommandPalette(false)}
+        />
+      )}
+
       {showShare && (
         <ShareModal
           edgeUrl={edgeUrl}
@@ -1488,6 +1977,12 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
           onClose={() => setShowWordCount(false)}
         />
       )}
+
+      {/* Floating Overleaf Toast Notifications */}
+      <FloatingToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((cur) => cur.filter((t) => t.id !== id))}
+      />
     </div>
   );
 };

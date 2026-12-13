@@ -390,14 +390,33 @@ export class TexMeshNodeServer {
       if (!canEditRole(role ?? undefined)) return c.json({ error: 'Solo lectura' }, 403);
 
       const zipBytes = new Uint8Array(await c.req.arrayBuffer());
-      const imported = await importProjectFromZip(zipBytes, this.cas);
+      if (zipBytes.byteLength === 0) {
+        return c.json({ error: 'El archivo ZIP está vacío' }, 400);
+      }
+      let imported;
+      try {
+        imported = await importProjectFromZip(zipBytes, this.cas);
+      } catch (err) {
+        return c.json({ error: err instanceof Error ? err.message : 'ZIP inválido' }, 400);
+      }
+
       const room = this.hub.getOrLoadRoom(projectId);
       const filesMap = room.manifest.doc.getMap<ProjectManifestEntry>('files');
       const now = Date.now();
 
+      // Indexar entradas existentes por ruta para evitar duplicados al importar ZIP
+      const existingByPath = new Map<string, ProjectManifestEntry>();
+      filesMap.forEach((entry) => {
+        existingByPath.set(entry.path, entry);
+      });
+
       room.manifest.doc.transact(() => {
         for (const [filePath, content] of Object.entries(imported.docs)) {
-          const docId = `doc_${randomHex(6)}`;
+          const prev = existingByPath.get(filePath);
+          const docId = prev?.kind === 'doc' && prev.docId ? prev.docId : `doc_${randomHex(6)}`;
+          if (prev && prev.fileId !== docId) {
+            filesMap.delete(prev.fileId);
+          }
           filesMap.set(docId, {
             fileId: docId,
             path: filePath,
@@ -407,26 +426,45 @@ export class TexMeshNodeServer {
           });
           const doc = this.hub.getOrLoadDoc(projectId, docId);
           doc.transact(() => {
-            doc.getText('source').insert(0, content);
+            const ytext = doc.getText('source');
+            if (ytext.length > 0) ytext.delete(0, ytext.length);
+            ytext.insert(0, content);
           }, 'zip-import');
         }
         for (const [filePath, blobInfo] of Object.entries(imported.blobs)) {
-          const fileId = `blob_${randomHex(6)}`;
+          const prev = existingByPath.get(filePath);
+          const fileId = prev?.kind === 'blob' ? prev.fileId : `blob_${randomHex(6)}`;
+          if (prev && prev.fileId !== fileId) {
+            filesMap.delete(prev.fileId);
+          }
           filesMap.set(fileId, {
             fileId,
             path: filePath,
             kind: 'blob',
             blobHash: blobInfo.hash,
+            mimeType: blobInfo.mimeType,
             size: blobInfo.size,
             updatedAt: now,
           });
         }
       }, 'zip-import');
 
+      if (imported.detectedMainFile) {
+        const curProj = this.store.getLocalProject(projectId);
+        this.store.upsertLocalProject({
+          id: projectId,
+          name: curProj?.name ?? projectId,
+          mainFile: imported.detectedMainFile,
+          compiler: curProj?.compiler ?? 'pdflatex',
+          updatedAt: now,
+        });
+      }
+
       this.hub.flushDirty();
       return c.json({
         importedDocs: Object.keys(imported.docs).length,
         importedBlobs: Object.keys(imported.blobs).length,
+        detectedMainFile: imported.detectedMainFile,
         entries: this.hub.listManifestEntries(projectId),
       });
     });

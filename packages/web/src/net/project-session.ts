@@ -196,6 +196,37 @@ export class ProjectSession {
     return this.manifestDoc.getArray<CommentThread>('comments');
   }
 
+  public getChatArray(): Y.Array<{
+    id: string;
+    authorId: string;
+    authorAlias: string;
+    body: string;
+    createdAt: number;
+  }> {
+    return this.manifestDoc.getArray('chat');
+  }
+
+  public upsertDocFile(filePath: string, content: string): ProjectManifestEntry {
+    const cleanPath = filePath.replace(/^\/+/, '');
+    const filesMap = this.getFilesMap();
+    let existing: ProjectManifestEntry | null = null;
+    filesMap.forEach((e) => {
+      if (e.path === cleanPath) existing = e;
+    });
+    if (existing && (existing as ProjectManifestEntry).kind === 'doc' && (existing as ProjectManifestEntry).docId) {
+      const target = existing as ProjectManifestEntry;
+      const ydoc = this.openDoc(target.docId!);
+      ydoc.transact(() => {
+        const ytext = ydoc.getText('source');
+        if (ytext.length > 0) ytext.delete(0, ytext.length);
+        ytext.insert(0, content);
+      });
+      filesMap.set(target.fileId, { ...target, updatedAt: Date.now() });
+      return target;
+    }
+    return this.createDocFile(cleanPath, content);
+  }
+
   public createDocFile(filePath: string, initialContent: string = ''): ProjectManifestEntry {
     const id = `doc_${crypto.randomUUID().slice(0, 12)}`;
     const entry: ProjectManifestEntry = {

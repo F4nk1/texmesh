@@ -1,8 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import classNames from 'classnames';
 import type { LeaderInfo, NodeDescriptor, ProjectSummary, UserProfile } from '@texmesh/protocol';
 import { EdgeApi, NodeApi } from '../../net/api.js';
+import {
+  createDefaultStarterTex,
+  parseZipClient,
+  seedOfflineProjectInIndexedDb,
+} from '../../net/zip-client.js';
 import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
+import {
+  ConfirmModal,
+  FloatingToastStack,
+  InputModal,
+  NotificationBanner,
+  UploadZipModal,
+  type NoticeVariant,
+  type ToastItem,
+} from '../../overleaf/Notifications.js';
 import type { OverleafPreferences } from '../../overleaf/preferences.js';
 import texmeshLogoLight from '../../overleaf/img/texmesh-brand/texmesh-logo-light.svg';
 import texmeshLogoDark from '../../overleaf/img/texmesh-brand/texmesh-logo-dark.svg';
@@ -35,28 +49,34 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [leader, setLeader] = useState<LeaderInfo | null>(null);
   const [nodes, setNodes] = useState<NodeDescriptor[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [filter, setFilter] = useState<FilterView>('all');
   const [searchText, setSearchText] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showNewMenu, setShowNewMenu] = useState(false);
 
   // Modals
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
-  const [newProjectName, setNewProjectName] = useState('');
-  const [creating, setCreating] = useState(false);
-
+  const [showUploadZipModal, setShowUploadZipModal] = useState(false);
   const [showJoinModal, setShowJoinModal] = useState(false);
-  const [joinCode, setJoinCode] = useState('');
-
+  const [renameTarget, setRenameTarget] = useState<ProjectSummary | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<ProjectSummary[] | null>(null);
   const [showInviteUserModal, setShowInviteUserModal] = useState(false);
   const [regInviteCode, setRegInviteCode] = useState<string | null>(null);
   const [showLegal, setShowLegal] = useState(false);
 
-  const zipUploadRef = useRef<HTMLInputElement>(null);
+  const pushToast = useCallback((variant: NoticeVariant, message: string, title?: string) => {
+    const id = `toast_${crypto.randomUUID().slice(0, 8)}`;
+    setToasts((cur) => [...cur, { id, variant, message, title }]);
+    setTimeout(() => {
+      setToasts((cur) => cur.filter((t) => t.id !== id));
+    }, 5000);
+  }, []);
 
   const refresh = useCallback(async () => {
-    setError(null);
+    setBannerError(null);
     try {
       const [projRes, leaderRes, nodesRes] = await Promise.all([
         EdgeApi.listProjects(edgeUrl, token),
@@ -67,7 +87,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
       setLeader(leaderRes);
       setNodes(nodesRes.nodes);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load projects');
+      setBannerError(err instanceof Error ? err.message : 'Unable to load projects');
     } finally {
       setLoading(false);
     }
@@ -87,88 +107,177 @@ export const Dashboard: React.FC<DashboardProps> = ({
     });
   }, [projects, filter, searchText]);
 
-  const handleCreateProject = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const name = newProjectName.trim();
-    if (!name) return;
-    setCreating(true);
-    setError(null);
+  const activeNodeUrl = fixedNodeUrl || leader?.leaderUrl || null;
+
+  const handleCreateBlankProject = async (name: string) => {
+    const { project } = await EdgeApi.createProject(edgeUrl, token, { name });
+    if (activeNodeUrl) {
+      try {
+        const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
+        await NodeApi.seed(activeNodeUrl, pTok, project.id, project.name);
+      } catch {
+        await seedOfflineProjectInIndexedDb(project.id, {
+          'main.tex': createDefaultStarterTex(project.name),
+        });
+      }
+    } else {
+      await seedOfflineProjectInIndexedDb(project.id, {
+        'main.tex': createDefaultStarterTex(project.name),
+      });
+    }
+    setShowNewProjectModal(false);
+    await refresh();
+    onOpenProject(project);
+  };
+
+  /**
+   * Rock-solid Overleaf-style ZIP upload:
+   * 1. Pre-validates and extracts the ZIP locally with fflate BEFORE creating the project.
+   * 2. Auto-detects the main .tex file (\documentclass).
+   * 3. Uploads to the active Node if online, OR seeds all text files directly into Yjs/IndexedDB
+   *    if offline so the project opens immediately with all files intact.
+   */
+  const handleUploadZipProject = async (file: File) => {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const parsed = parseZipClient(bytes); // throws descriptive error if corrupt/empty
+    const baseName = file.name.replace(/\.zip$/i, '').trim() || 'Imported Project';
+    const mainFile = parsed.detectedMainFile ?? 'main.tex';
+
+    const { project } = await EdgeApi.createProject(edgeUrl, token, {
+      name: baseName,
+      mainFile,
+    });
+
+    if (activeNodeUrl) {
+      try {
+        const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
+        await NodeApi.importZip(activeNodeUrl, pTok, project.id, bytes);
+        setShowUploadZipModal(false);
+        pushToast(
+          'success',
+          `Imported ${parsed.totalFiles} files into "${project.name}" (main: ${mainFile}).`
+        );
+        await refresh();
+        onOpenProject(project);
+        return;
+      } catch (err) {
+        // Fallback to client-side offline import if node request fails
+        await seedOfflineProjectInIndexedDb(project.id, parsed.docs);
+        setShowUploadZipModal(false);
+        pushToast(
+          'warning',
+          `Node upload failed (${err instanceof Error ? err.message : 'unreachable'}). Loaded ${
+            Object.keys(parsed.docs).length
+          } text files locally into IndexedDB.`,
+          'Imported locally (Offline fallback)'
+        );
+        await refresh();
+        onOpenProject(project);
+        return;
+      }
+    }
+
+    // No host online: populate Yjs + IndexedDB directly on client
+    await seedOfflineProjectInIndexedDb(project.id, parsed.docs);
+    setShowUploadZipModal(false);
+    const docCount = Object.keys(parsed.docs).length;
+    const blobCount = parsed.blobs.length;
+    if (blobCount > 0) {
+      pushToast(
+        'warning',
+        `Loaded ${docCount} text files locally. ${blobCount} binary assets (images/PDFs) require a running node to upload and compile.`,
+        'Imported in offline mode'
+      );
+    } else {
+      pushToast('success', `Imported ${docCount} files locally into "${project.name}".`);
+    }
+    await refresh();
+    onOpenProject(project);
+  };
+
+  const handleCloneProject = async (source: ProjectSummary) => {
     try {
-      const { project } = await EdgeApi.createProject(edgeUrl, token, { name });
-      const targetNode = fixedNodeUrl || leader?.leaderUrl;
-      if (targetNode) {
-        try {
-          const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
-          await NodeApi.seed(targetNode, pTok, project.id, project.name);
-        } catch {
-          // Will seed on connect
+      const copyName = `${source.name} (Copy)`;
+      const { project } = await EdgeApi.createProject(edgeUrl, token, {
+        name: copyName,
+        mainFile: source.mainFile,
+        compiler: source.compiler,
+      });
+
+      if (activeNodeUrl) {
+        const [{ token: srcTok }, { token: dstTok }] = await Promise.all([
+          EdgeApi.getProjectToken(edgeUrl, token, source.id),
+          EdgeApi.getProjectToken(edgeUrl, token, project.id),
+        ]);
+        const zipRes = await fetch(NodeApi.exportZipUrl(activeNodeUrl, srcTok, source.id));
+        if (zipRes.ok) {
+          const zipBytes = new Uint8Array(await zipRes.arrayBuffer());
+          await NodeApi.importZip(activeNodeUrl, dstTok, project.id, zipBytes);
         }
       }
-      setNewProjectName('');
-      setShowNewProjectModal(false);
+
+      pushToast('success', `Created copy "${copyName}".`);
       await refresh();
-      onOpenProject(project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create project');
-    } finally {
-      setCreating(false);
+      pushToast('error', err instanceof Error ? err.message : 'Unable to copy project.');
     }
   };
 
-  const handleUploadZipProject = async (file: File) => {
-    const baseName = file.name.replace(/\.zip$/i, '').trim() || 'Imported Project';
-    setCreating(true);
-    setError(null);
+  const handleDownloadProjectZip = async (p: ProjectSummary) => {
+    if (!activeNodeUrl) {
+      pushToast(
+        'warning',
+        'Open the project to export a local ZIP while offline, or start a TeXMesh node.'
+      );
+      return;
+    }
     try {
-      const { project } = await EdgeApi.createProject(edgeUrl, token, { name: baseName });
-      const targetNode = fixedNodeUrl || leader?.leaderUrl;
-      if (targetNode) {
-        const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        await NodeApi.importZip(targetNode, pTok, project.id, bytes);
+      const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, p.id);
+      window.open(NodeApi.exportZipUrl(activeNodeUrl, pTok, p.id), '_blank', 'noopener');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to download ZIP.');
+    }
+  };
+
+  const handleJoinByCode = async (code: string) => {
+    const { project } = await EdgeApi.acceptProjectInvite(edgeUrl, token, code);
+    setShowJoinModal(false);
+    pushToast('success', `Joined project "${project.name}".`);
+    await refresh();
+    onOpenProject(project);
+  };
+
+  const handleRenameProject = async (p: ProjectSummary, newName: string) => {
+    await EdgeApi.updateProject(edgeUrl, token, p.id, { name: newName });
+    setRenameTarget(null);
+    pushToast('success', `Renamed project to "${newName}".`);
+    await refresh();
+  };
+
+  const handleConfirmDelete = async (targets: ProjectSummary[]) => {
+    for (const p of targets) {
+      if (p.role === 'OWNER') {
+        await EdgeApi.deleteProject(edgeUrl, token, p.id);
       }
-      await refresh();
-      onOpenProject(project);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to import ZIP project');
-    } finally {
-      setCreating(false);
     }
-  };
-
-  const handleJoinByCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!joinCode.trim()) return;
-    setError(null);
-    try {
-      const { project } = await EdgeApi.acceptProjectInvite(edgeUrl, token, joinCode.trim());
-      setJoinCode('');
-      setShowJoinModal(false);
-      await refresh();
-      onOpenProject(project);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid invite code');
-    }
-  };
-
-  const handleDeleteProject = async (p: ProjectSummary) => {
-    if (!window.confirm(`Delete project "${p.name}"? This cannot be undone.`)) return;
-    try {
-      await EdgeApi.deleteProject(edgeUrl, token, p.id);
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete project');
-    }
+    setSelectedIds(new Set());
+    setDeleteTargets(null);
+    pushToast(
+      'success',
+      targets.length === 1
+        ? `Deleted "${targets[0]!.name}".`
+        : `Deleted ${targets.length} projects.`
+    );
+    await refresh();
   };
 
   const handleGenerateRegisterInvite = async () => {
-    setError(null);
     try {
       const { invite } = await EdgeApi.createRegisterInvite(edgeUrl, token, 10);
       setRegInviteCode(invite.code);
       setShowInviteUserModal(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate user invite');
+      pushToast('error', err instanceof Error ? err.message : 'Unable to generate user invite');
     }
   };
 
@@ -184,6 +293,17 @@ export const Dashboard: React.FC<DashboardProps> = ({
     });
   };
 
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const ownedSelected = filteredProjects.filter((p) => selectedIds.has(p.id) && p.role === 'OWNER');
+
   const titleLabel =
     filter === 'all'
       ? 'All projects'
@@ -196,18 +316,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
   return (
     <div className="project-ds-nav-page ds-nav-hides-top-navbar">
       {showNewMenu && <div className="ol-dropdown-backdrop" onClick={() => setShowNewMenu(false)} />}
-
-      <input
-        ref={zipUploadRef}
-        type="file"
-        accept=".zip"
-        className="d-none"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void handleUploadZipProject(f);
-          e.target.value = '';
-        }}
-      />
 
       <div className="project-list-wrapper">
         {/* Authentic Overleaf Left Sidebar */}
@@ -231,7 +339,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
             {showNewMenu && (
               <ul
                 className="dropdown-menu show"
-                style={{ top: 'calc(100% - 8px)', left: 'var(--spacing-05)', right: 'var(--spacing-08)', zIndex: 1000 }}
+                style={{
+                  top: 'calc(100% - 8px)',
+                  left: 'var(--spacing-05)',
+                  right: 'var(--spacing-08)',
+                  zIndex: 1000,
+                }}
               >
                 <li>
                   <button
@@ -252,7 +365,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                     className="dropdown-item d-flex align-items-center gap-2"
                     onClick={() => {
                       setShowNewMenu(false);
-                      zipUploadRef.current?.click();
+                      setShowUploadZipModal(true);
                     }}
                   >
                     <MaterialIcon type="upload_file" style={{ fontSize: '18px' }} />
@@ -331,9 +444,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </ul>
             </div>
 
-            {/* Bottom Account & Theme Controls (Overleaf DS Nav Lower Sidebar) */}
+            {/* Bottom Account & Theme Controls */}
             <div className="ds-nav-sidebar-lower show-shadow pb-3 d-flex flex-column gap-2">
-              {/* Overleaf Light / Dark Theme Toggle */}
               <div className="theme-toggle px-2">
                 <legend>Theme</legend>
                 <div className="theme-toggle-radios">
@@ -409,7 +521,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </nav>
         </aside>
 
-        {/* Main Overleaf Content Panel */}
+        {/* Main Content Panel */}
         <div className="project-ds-nav-content-and-messages">
           <div className="project-ds-nav-content">
             <div className="project-ds-nav-main">
@@ -432,17 +544,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           ? `Connected via local node (${fixedNodeUrl})`
                           : leader?.leaderUrl
                             ? `Active cluster leader: ${leader.leaderUrl}`
-                            : 'No active compile node online (offline editing available)'
+                            : 'No compile node online — local/offline editing is active'
                       }
                     >
                       <MaterialIcon
-                        type={fixedNodeUrl || leader?.leaderUrl ? 'cloud_done' : 'cloud_off'}
+                        type={activeNodeUrl ? 'cloud_done' : 'cloud_off'}
                         style={{
                           fontSize: '16px',
-                          color:
-                            fixedNodeUrl || leader?.leaderUrl
-                              ? 'var(--content-positive-themed)'
-                              : 'var(--content-warning-themed)',
+                          color: activeNodeUrl
+                            ? 'var(--content-positive-themed)'
+                            : 'var(--content-warning-themed)',
                         }}
                       />
                       <span>
@@ -450,7 +561,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           ? 'Local node'
                           : leader?.leaderNodeId
                             ? `Host: ${leader.leaderNodeId}`
-                            : 'Offline mode'}
+                            : 'Offline mode (no host online)'}
                       </span>
                     </span>
 
@@ -471,7 +582,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
                 </div>
 
-                {error && <div className="alert alert-danger py-2 small">{error}</div>}
+                {bannerError && (
+                  <NotificationBanner
+                    variant="error"
+                    message={bannerError}
+                    onDismiss={() => setBannerError(null)}
+                    className="mb-3"
+                  />
+                )}
 
                 {filter === 'nodes' ? (
                   <div className="card" style={{ backgroundColor: 'var(--bg-primary-themed)' }}>
@@ -488,10 +606,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         </button>
                       </div>
                       {nodes.length === 0 ? (
-                        <p className="text-muted small mb-0">
-                          No peer nodes are currently registered with the Edge coordinator. Run{' '}
-                          <code>npm run start:node</code> on any machine with TeX Live to join the pool.
-                        </p>
+                        <NotificationBanner
+                          variant="info"
+                          title="No active compile hosts connected"
+                          message="You can still create, import ZIPs, and edit LaTeX files locally in your browser (IndexedDB). To compile PDFs and sync across peers, start a node with: npm run start:node"
+                        />
                       ) : (
                         <div className="table-responsive">
                           <table className="table table-hover mb-0 align-middle">
@@ -544,9 +663,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
                 ) : (
                   <div className="project-ds-nav-project-list">
-                    {/* Search + Quick Actions Row */}
+                    {/* Search + Bulk Actions / Quick Actions */}
                     <div className="row g-2 align-items-center mb-3">
-                      <div className="col-md-8 col-lg-7">
+                      <div className="col-md-7 col-lg-6">
                         <div className="input-group">
                           <span className="input-group-text">
                             <MaterialIcon type="search" style={{ fontSize: '18px' }} />
@@ -560,14 +679,32 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           />
                         </div>
                       </div>
-                      <div className="col-md-4 col-lg-5 d-flex justify-content-md-end gap-2">
+                      <div className="col-md-5 col-lg-6 d-flex justify-content-md-end gap-2 flex-wrap">
+                        {ownedSelected.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn btn-outline-danger btn-sm d-inline-flex align-items-center gap-1"
+                            onClick={() => setDeleteTargets(ownedSelected)}
+                          >
+                            <MaterialIcon type="delete" style={{ fontSize: '16px' }} />
+                            Delete ({ownedSelected.length})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
+                          onClick={() => setShowUploadZipModal(true)}
+                        >
+                          <MaterialIcon type="upload_file" style={{ fontSize: '16px' }} />
+                          Upload .zip
+                        </button>
                         <button
                           type="button"
                           className="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
                           onClick={() => setShowJoinModal(true)}
                         >
                           <MaterialIcon type="group_add" style={{ fontSize: '16px' }} />
-                          Join with code
+                          Join code
                         </button>
                         <button
                           type="button"
@@ -580,7 +717,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                       </div>
                     </div>
 
-                    {/* Overleaf Authentic Projects Table */}
+                    {/* Authentic Overleaf Projects Table */}
                     {loading ? (
                       <div className="p-5 text-center text-muted">Loading projects…</div>
                     ) : filteredProjects.length === 0 ? (
@@ -607,7 +744,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             <button
                               type="button"
                               className="btn btn-outline-secondary"
-                              onClick={() => zipUploadRef.current?.click()}
+                              onClick={() => setShowUploadZipModal(true)}
                             >
                               Upload .zip
                             </button>
@@ -625,9 +762,26 @@ export const Dashboard: React.FC<DashboardProps> = ({
                         <table className="table table-hover project-dash-table mb-0 align-middle">
                           <thead>
                             <tr>
-                              <th style={{ width: '48%' }}>Title</th>
+                              <th style={{ width: '36px' }}>
+                                <input
+                                  type="checkbox"
+                                  className="form-check-input"
+                                  aria-label="Select all projects"
+                                  checked={
+                                    filteredProjects.length > 0 &&
+                                    filteredProjects.every((p) => selectedIds.has(p.id))
+                                  }
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setSelectedIds(new Set(filteredProjects.map((p) => p.id)));
+                                    } else {
+                                      setSelectedIds(new Set());
+                                    }
+                                  }}
+                                />
+                              </th>
+                              <th style={{ width: '42%' }}>Title</th>
                               <th>Owner / Role</th>
-                              <th>Compiler</th>
                               <th>Last Modified</th>
                               <th className="text-end">Actions</th>
                             </tr>
@@ -635,6 +789,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           <tbody>
                             {filteredProjects.map((p) => (
                               <tr key={p.id}>
+                                <td>
+                                  <input
+                                    type="checkbox"
+                                    className="form-check-input"
+                                    aria-label={`Select ${p.name}`}
+                                    checked={selectedIds.has(p.id)}
+                                    onChange={() => toggleSelect(p.id)}
+                                  />
+                                </td>
                                 <td className="dash-cell-name">
                                   <a
                                     href={`#project/${p.id}`}
@@ -647,31 +810,46 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                     {p.name}
                                   </a>
                                 </td>
-                                <td className="small">
-                                  {p.role === 'OWNER' ? 'You' : p.role}
-                                </td>
-                                <td className="small font-monospace text-muted">{p.compiler}</td>
+                                <td className="small">{p.role === 'OWNER' ? 'You' : p.role}</td>
                                 <td className="small text-muted">
                                   {new Date(p.updatedAt).toLocaleString()}
                                 </td>
-                                <td className="text-end">
+                                <td className="text-end text-nowrap">
                                   <button
                                     type="button"
                                     className="btn btn-link btn-sm"
-                                    title="Open in editor"
-                                    onClick={() => onOpenProject(p)}
+                                    title="Copy project"
+                                    onClick={() => void handleCloneProject(p)}
                                   >
-                                    <MaterialIcon type="open_in_new" style={{ fontSize: '18px' }} />
+                                    <MaterialIcon type="content_copy" style={{ fontSize: '18px' }} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-link btn-sm"
+                                    title="Download .zip"
+                                    onClick={() => void handleDownloadProjectZip(p)}
+                                  >
+                                    <MaterialIcon type="download" style={{ fontSize: '18px' }} />
                                   </button>
                                   {p.role === 'OWNER' && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-link btn-sm text-danger"
-                                      title="Delete project"
-                                      onClick={() => void handleDeleteProject(p)}
-                                    >
-                                      <MaterialIcon type="delete" style={{ fontSize: '18px' }} />
-                                    </button>
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn-link btn-sm"
+                                        title="Rename project"
+                                        onClick={() => setRenameTarget(p)}
+                                      >
+                                        <MaterialIcon type="edit" style={{ fontSize: '18px' }} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-link btn-sm text-danger"
+                                        title="Delete project"
+                                        onClick={() => setDeleteTargets([p])}
+                                      >
+                                        <MaterialIcon type="delete" style={{ fontSize: '18px' }} />
+                                      </button>
+                                    </>
                                   )}
                                 </td>
                               </tr>
@@ -683,7 +861,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
                 )}
               </main>
-              <footer className="mt-4 pt-3 border-top text-muted" style={{ fontSize: '12px', borderColor: 'var(--border-divider-themed)' }}>
+              <footer
+                className="mt-4 pt-3 border-top text-muted"
+                style={{ fontSize: '12px', borderColor: 'var(--border-divider-themed)' }}
+              >
                 TeXMesh (GNU AGPLv3) — Independent community fork derived from Overleaf CE · Not
                 affiliated with Overleaf / Digital Science ·{' '}
                 <a
@@ -708,105 +889,62 @@ export const Dashboard: React.FC<DashboardProps> = ({
         </div>
       </div>
 
-      {showLegal && <AboutLegalModal onClose={() => setShowLegal(false)} />}
-
-      {/* New Project Modal */}
+      {/* Modals */}
       {showNewProjectModal && (
-        <div
-          className="ol-modal-overlay"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setShowNewProjectModal(false)}
-        >
-          <div className="modal-dialog modal-sm" onClick={(e) => e.stopPropagation()}>
-            <form className="modal-content" onSubmit={handleCreateProject}>
-              <div className="modal-header">
-                <h3 className="modal-title h5 mb-0">New Project</h3>
-                <button
-                  type="button"
-                  className="btn-close"
-                  aria-label="Close"
-                  onClick={() => setShowNewProjectModal(false)}
-                />
-              </div>
-              <div className="modal-body">
-                <label className="form-label small fw-semibold">Project Name</label>
-                <input
-                  autoFocus
-                  type="text"
-                  required
-                  className="form-control"
-                  placeholder="e.g. Research Paper 2026"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                />
-              </div>
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setShowNewProjectModal(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" disabled={creating} className="btn btn-primary btn-sm">
-                  {creating ? 'Creating…' : 'Create'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <InputModal
+          title="New Project"
+          label="Project Name"
+          placeholder="e.g. Research Paper 2026"
+          confirmLabel="Create"
+          onCancel={() => setShowNewProjectModal(false)}
+          onSubmit={handleCreateBlankProject}
+        />
       )}
 
-      {/* Join Project Invite Modal */}
+      {showUploadZipModal && (
+        <UploadZipModal
+          onUpload={handleUploadZipProject}
+          onClose={() => setShowUploadZipModal(false)}
+        />
+      )}
+
       {showJoinModal && (
-        <div
-          className="ol-modal-overlay"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setShowJoinModal(false)}
-        >
-          <div className="modal-dialog modal-sm" onClick={(e) => e.stopPropagation()}>
-            <form className="modal-content" onSubmit={handleJoinByCode}>
-              <div className="modal-header">
-                <h3 className="modal-title h5 mb-0">Join Project</h3>
-                <button
-                  type="button"
-                  className="btn-close"
-                  aria-label="Close"
-                  onClick={() => setShowJoinModal(false)}
-                />
-              </div>
-              <div className="modal-body">
-                <label className="form-label small fw-semibold">Project Invite Code</label>
-                <input
-                  autoFocus
-                  type="text"
-                  required
-                  className="form-control font-monospace"
-                  placeholder="Paste invite code"
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value)}
-                />
-              </div>
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setShowJoinModal(false)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="btn btn-primary btn-sm">
-                  Join
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <InputModal
+          title="Join Project"
+          label="Project Invite Code"
+          placeholder="Paste invite code"
+          confirmLabel="Join"
+          onCancel={() => setShowJoinModal(false)}
+          onSubmit={handleJoinByCode}
+        />
       )}
 
-      {/* Admin Invite User Modal */}
+      {renameTarget && (
+        <InputModal
+          title="Rename Project"
+          label="New Project Name"
+          initialValue={renameTarget.name}
+          confirmLabel="Rename"
+          onCancel={() => setRenameTarget(null)}
+          onSubmit={(name) => handleRenameProject(renameTarget, name)}
+        />
+      )}
+
+      {deleteTargets && (
+        <ConfirmModal
+          title={deleteTargets.length === 1 ? 'Delete Project' : `Delete ${deleteTargets.length} Projects`}
+          body={
+            deleteTargets.length === 1
+              ? `Permanently delete "${deleteTargets[0]!.name}"? This cannot be undone.`
+              : `Permanently delete ${deleteTargets.length} selected projects? This cannot be undone.`
+          }
+          confirmLabel="Delete"
+          danger
+          onCancel={() => setDeleteTargets(null)}
+          onConfirm={() => handleConfirmDelete(deleteTargets)}
+        />
+      )}
+
       {showInviteUserModal && regInviteCode && (
         <div
           className="ol-modal-overlay"
@@ -827,7 +965,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </div>
               <div className="modal-body">
                 <p className="small text-muted">
-                  Share this invite code with teammates so they can register an account (up to 10 uses):
+                  Share this invite code with teammates so they can register an account (up to 10
+                  uses):
                 </p>
                 <div className="input-group input-group-sm">
                   <input
@@ -839,7 +978,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <button
                     type="button"
                     className="btn btn-outline-secondary"
-                    onClick={() => void navigator.clipboard.writeText(regInviteCode)}
+                    onClick={() => {
+                      void navigator.clipboard.writeText(regInviteCode);
+                      pushToast('success', 'Invite code copied to clipboard.');
+                    }}
                   >
                     Copy
                   </button>
@@ -858,6 +1000,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         </div>
       )}
+
+      {showLegal && <AboutLegalModal onClose={() => setShowLegal(false)} />}
+
+      <FloatingToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((cur) => cur.filter((t) => t.id !== id))}
+      />
     </div>
   );
 };

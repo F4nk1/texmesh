@@ -294,10 +294,18 @@ export const NodeApi = {
       },
       body: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
     });
-    if (!res.ok) throw new Error(`Error subiendo blob (${res.status})`);
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error ?? `Upload failed (HTTP ${res.status})`);
+    }
     return (await res.json()) as { hash: string; size: number };
   },
-  async importZip(nodeUrl: string, token: string, projectId: string, zipBytes: Uint8Array) {
+  async importZip(
+    nodeUrl: string,
+    token: string,
+    projectId: string,
+    zipBytes: Uint8Array
+  ): Promise<{ importedDocs: number; importedBlobs: number; detectedMainFile?: string | null }> {
     const res = await fetch(
       `${nodeUrl.replace(/\/+$/, '')}/api/projects/${encodeURIComponent(projectId)}/import.zip`,
       {
@@ -309,8 +317,15 @@ export const NodeApi = {
         body: zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength) as ArrayBuffer,
       }
     );
-    if (!res.ok) throw new Error(`Error importando ZIP (${res.status})`);
-    return await res.json();
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error ?? `ZIP import failed (HTTP ${res.status})`);
+    }
+    return (await res.json()) as {
+      importedDocs: number;
+      importedBlobs: number;
+      detectedMainFile?: string | null;
+    };
   },
   blobUrl(nodeUrl: string, token: string, hash: string, mime?: string): string {
     const u = new URL(`${nodeUrl.replace(/\/+$/, '')}/api/blobs/${hash}`);

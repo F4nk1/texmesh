@@ -10,7 +10,8 @@ export interface FileTreeProps {
   canEdit: boolean;
   onSelect: (entry: ProjectManifestEntry) => void;
   onCreateFile: (filePath: string) => void;
-  onUploadBlob: (file: File) => Promise<void>;
+  onUploadFile: (file: File) => Promise<void>;
+  onOpenZipUpload?: () => void;
   onImportZip?: (file: File) => Promise<void>;
   onRename: (entry: ProjectManifestEntry) => void;
   onDelete: (entry: ProjectManifestEntry) => void;
@@ -88,7 +89,8 @@ export const FileTree: React.FC<FileTreeProps> = ({
   canEdit,
   onSelect,
   onCreateFile,
-  onUploadBlob,
+  onUploadFile,
+  onOpenZipUpload,
   onImportZip,
   onRename,
   onDelete,
@@ -99,8 +101,8 @@ export const FileTree: React.FC<FileTreeProps> = ({
   const [creatingKind, setCreatingKind] = useState<'file' | 'folder' | null>(null);
   const [newPath, setNewPath] = useState('');
   const [menuFileId, setMenuFileId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   const uploadInputRef = useRef<HTMLInputElement>(null);
-  const zipInputRef = useRef<HTMLInputElement>(null);
 
   const tree = useMemo(() => buildTree(files), [files]);
 
@@ -288,12 +290,38 @@ export const FileTree: React.FC<FileTreeProps> = ({
     </ul>
   );
 
+  const handleDropFiles = async (fileList: FileList | null) => {
+    if (!canEdit || !fileList || fileList.length === 0) return;
+    for (const file of Array.from(fileList)) {
+      if (file.name.toLowerCase().endsWith('.zip') && onImportZip) {
+        await onImportZip(file);
+      } else {
+        await onUploadFile(file);
+      }
+    }
+  };
+
   return (
     <div
       className={classNames('file-tree-panel d-flex flex-column h-100', {
         'file-tree-panel-collapsed': collapsed,
       })}
-      style={{ backgroundColor: 'var(--file-tree-bg)' }}
+      style={{
+        backgroundColor: dragOver ? 'var(--bg-accent-03)' : 'var(--file-tree-bg)',
+        outline: dragOver ? '2px dashed var(--green-60)' : 'none',
+        outlineOffset: '-3px',
+      }}
+      onDragOver={(e) => {
+        if (!canEdit) return;
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        void handleDropFiles(e.dataTransfer.files);
+      }}
     >
       <div className="file-tree-toolbar">
         <button
@@ -342,12 +370,12 @@ export const FileTree: React.FC<FileTreeProps> = ({
             >
               <MaterialIcon type="upload" style={{ fontSize: '18px' }} />
             </button>
-            {onImportZip && (
+            {onOpenZipUpload && (
               <button
                 type="button"
                 className="btn btn-sm border-0 bg-transparent file-tree-toolbar-action-button"
-                title="Upload project ZIP"
-                onClick={() => zipInputRef.current?.click()}
+                title="Import project ZIP"
+                onClick={onOpenZipUpload}
               >
                 <MaterialIcon type="folder_zip" style={{ fontSize: '18px' }} />
               </button>
@@ -355,26 +383,13 @@ export const FileTree: React.FC<FileTreeProps> = ({
             <input
               ref={uploadInputRef}
               type="file"
+              multiple
               className="d-none"
               onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) void onUploadBlob(file);
+                void handleDropFiles(e.target.files);
                 e.target.value = '';
               }}
             />
-            {onImportZip && (
-              <input
-                ref={zipInputRef}
-                type="file"
-                accept=".zip"
-                className="d-none"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) void onImportZip(file);
-                  e.target.value = '';
-                }}
-              />
-            )}
           </div>
         )}
       </div>

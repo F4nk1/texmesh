@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { SnapshotMeta } from '@texmesh/protocol';
 import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
+import { ConfirmModal } from '../../overleaf/Notifications.js';
 
 export interface HistoryPanelProps {
   snapshots: SnapshotMeta[];
@@ -21,6 +22,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 }) => {
   const [label, setLabel] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmRestore, setConfirmRestore] = useState<SnapshotMeta | null>(null);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -44,7 +46,10 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
         color: 'var(--content-primary-themed)',
       }}
     >
-      <div className="rail-panel-header border-bottom" style={{ borderColor: 'var(--border-divider-themed)' }}>
+      <div
+        className="rail-panel-header border-bottom"
+        style={{ borderColor: 'var(--border-divider-themed)' }}
+      >
         <h2 className="rail-panel-title d-flex align-items-center gap-2">
           <MaterialIcon type="history" style={{ fontSize: '18px' }} />
           History
@@ -83,7 +88,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
 
       <div className="flex-grow-1 overflow-auto p-3 d-flex flex-column gap-2">
         {loading ? (
-          <div className="text-muted small">Loading history…</div>
+          <div className="text-muted small">Connect to a node to view saved version snapshots.</div>
         ) : snapshots.length === 0 ? (
           <div className="text-center py-4 small text-muted">
             <MaterialIcon type="bookmark_border" style={{ fontSize: '28px', marginBottom: '6px' }} />
@@ -119,15 +124,7 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
                       disabled={busy}
                       className="btn btn-outline-secondary btn-sm py-0 px-2"
                       style={{ fontSize: '11px' }}
-                      onClick={async () => {
-                        if (!window.confirm(`Restore version "${snap.label}"?`)) return;
-                        setBusy(true);
-                        try {
-                          await onRestoreSnapshot(snap.id);
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
+                      onClick={() => setConfirmRestore(snap)}
                     >
                       Restore
                     </button>
@@ -138,6 +135,20 @@ export const HistoryPanel: React.FC<HistoryPanelProps> = ({
           ))
         )}
       </div>
+
+      {confirmRestore && (
+        <ConfirmModal
+          title="Restore version"
+          body={`Restore version "${confirmRestore.label}"? All project files will be updated in real time for all collaborators.`}
+          confirmLabel="Restore"
+          onCancel={() => setConfirmRestore(null)}
+          onConfirm={async () => {
+            const id = confirmRestore.id;
+            setConfirmRestore(null);
+            await onRestoreSnapshot(id);
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -6,6 +6,7 @@ import type { OverallTheme } from '../../overleaf/cm6-theme.js';
 import texmeshLogoLight from '../../overleaf/img/texmesh-brand/texmesh-logo-light.svg';
 import texmeshLogoDark from '../../overleaf/img/texmesh-brand/texmesh-logo-dark.svg';
 import { AboutLegalModal } from '../panels/IdeModals.js';
+import { NotificationBanner } from '../../overleaf/Notifications.js';
 
 export interface AuthScreenProps {
   initialEdgeUrl: string;
@@ -111,16 +112,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
 
               {localNodeBanner && (
-                <div className="alert alert-success py-2 small d-flex align-items-center gap-2 mb-3">
-                  <MaterialIcon type="dns" style={{ fontSize: '18px' }} />
-                  <span>{localNodeBanner}</span>
-                </div>
+                <NotificationBanner
+                  variant="success"
+                  message={localNodeBanner}
+                  className="mb-3"
+                />
               )}
 
               {error && (
-                <div className="alert alert-danger py-2 small mb-3" role="alert">
-                  {error}
-                </div>
+                <NotificationBanner
+                  variant="error"
+                  message={error}
+                  onDismiss={() => setError(null)}
+                  className="mb-3"
+                />
               )}
 
               <form onSubmit={handleSubmit} className="d-flex flex-column gap-3">
