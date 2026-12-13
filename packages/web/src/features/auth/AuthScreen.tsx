@@ -3,8 +3,9 @@ import type { UserProfile } from '@texmesh/protocol';
 import { EdgeApi } from '../../net/api.js';
 import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 import type { OverallTheme } from '../../overleaf/cm6-theme.js';
-import overleafLogoGreen from '../../overleaf/img/ol-brand/overleaf-green.svg';
-import overleafLogoWhite from '../../overleaf/img/ol-brand/overleaf-white.svg';
+import texmeshLogoLight from '../../overleaf/img/texmesh-brand/texmesh-logo-light.svg';
+import texmeshLogoDark from '../../overleaf/img/texmesh-brand/texmesh-logo-dark.svg';
+import { AboutLegalModal } from '../panels/IdeModals.js';
 
 export interface AuthScreenProps {
   initialEdgeUrl: string;
@@ -30,6 +31,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [inviteCode, setInviteCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showLegal, setShowLegal] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -74,8 +76,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         }}
       >
         <img
-          src={overallTheme === 'dark' ? overleafLogoWhite : overleafLogoGreen}
-          alt="Overleaf"
+          src={overallTheme === 'dark' ? texmeshLogoDark : texmeshLogoLight}
+          alt="TeXMesh"
           style={{ height: '34px' }}
         />
         <button
@@ -101,10 +103,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             <div className="card-body p-4">
               <div className="login-register-header text-center mb-4">
                 <h1 className="h3 mb-1">
-                  {mode === 'login' ? 'Log in to Overleaf' : 'Register an account'}
+                  {mode === 'login' ? 'Log in to TeXMesh' : 'Register for TeXMesh'}
                 </h1>
                 <p className="small text-muted mb-0">
-                  TeXMesh Local-First Collaborative LaTeX
+                  Local-First Collaborative LaTeX
                 </p>
               </div>
 
@@ -255,6 +257,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
         </div>
       </main>
+
+      <footer
+        className="text-center py-3 px-4 border-top small text-muted"
+        style={{
+          backgroundColor: 'var(--bg-primary-themed)',
+          borderColor: 'var(--border-divider-themed)',
+          fontSize: '12px',
+        }}
+      >
+        TeXMesh — Independent fork derived from Overleaf CE (GNU AGPLv3) · Not affiliated with
+        Overleaf / Digital Science ·{' '}
+        <a
+          href="https://github.com/F4nk1/texmesh"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-decoration-none"
+        >
+          Source Code
+        </a>{' '}
+        ·{' '}
+        <button
+          type="button"
+          className="btn btn-link btn-sm p-0 align-baseline text-decoration-none"
+          style={{ fontSize: '12px' }}
+          onClick={() => setShowLegal(true)}
+        >
+          License &amp; Legal Notice
+        </button>
+      </footer>
+
+      {showLegal && <AboutLegalModal onClose={() => setShowLegal(false)} />}
     </div>
   );
 };

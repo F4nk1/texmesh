@@ -103,7 +103,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       });
                     }}
                   >
-                    <option value="light">Light (Overleaf default)</option>
+                    <option value="light">Light (Default)</option>
                     <option value="dark">Dark</option>
                   </select>
                 </div>
@@ -323,6 +323,124 @@ export const WordCountModal: React.FC<{
           <div className="modal-footer">
             <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
               Done
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const AboutLegalModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  return (
+    <div className="ol-modal-overlay" role="dialog" aria-modal="true" onClick={onClose}>
+      <div className="modal-dialog modal-md" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-content">
+          <div className="modal-header">
+            <h3 className="modal-title h5 mb-0 d-flex align-items-center gap-2">
+              <img
+                src="/favicon.svg"
+                alt="TeXMesh"
+                style={{ width: '22px', height: '22px' }}
+              />
+              <span>About TeXMesh &amp; License</span>
+            </h3>
+            <button type="button" className="btn-close" aria-label="Close" onClick={onClose} />
+          </div>
+          <div className="modal-body d-flex flex-column gap-3 small">
+            <div className="d-flex align-items-center gap-3">
+              <img
+                src="/texmesh-icon.jpg"
+                alt="TeXMesh emblem"
+                className="rounded border"
+                style={{ width: '64px', height: '64px', objectFit: 'cover' }}
+              />
+              <div>
+                <div className="fw-bold fs-6">TeXMesh</div>
+                <div className="text-muted">
+                  Local-First Collaborative LaTeX · Dynamic N-Host Pool
+                </div>
+                <div className="text-muted" style={{ fontSize: '12px' }}>
+                  Licensed under GNU Affero General Public License v3.0 (AGPL-3.0)
+                </div>
+              </div>
+            </div>
+
+            <div
+              className="p-3 rounded border"
+              style={{
+                backgroundColor: 'var(--bg-secondary-themed)',
+                borderColor: 'var(--border-primary-themed)',
+              }}
+            >
+              <div className="fw-semibold mb-1">Fork &amp; Modification Notice (AGPLv3 §5)</div>
+              <p className="mb-0">
+                TeXMesh is a modified, independent open-source derivative based on{' '}
+                <a
+                  href="https://github.com/overleaf/overleaf"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Overleaf Community Edition
+                </a>{' '}
+                (copyright Overleaf / ShareLaTeX contributors, licensed under GNU AGPL-3.0). Modified
+                in 2026 by the TeXMesh maintainers to replace the microservice backend with a
+                Local-First Yjs CRDT + SQLite WAL architecture, Cloudflare D1 leader election, and
+                sandboxed delegated LaTeX compilation.
+              </p>
+            </div>
+
+            <div
+              className="p-3 rounded border"
+              style={{
+                backgroundColor: 'var(--bg-secondary-themed)',
+                borderColor: 'var(--border-primary-themed)',
+              }}
+            >
+              <div className="fw-semibold mb-1">Corresponding Source Code (AGPLv3 §13)</div>
+              <p className="mb-2">
+                In compliance with Section 13 of the GNU AGPLv3, the complete corresponding source
+                code of this running application, license text, and attribution notices are freely
+                available:
+              </p>
+              <div className="d-flex flex-wrap gap-2">
+                <a
+                  href="https://github.com/F4nk1/texmesh"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-outline-primary btn-sm"
+                >
+                  Source Repository (GitHub)
+                </a>
+                <a
+                  href="https://github.com/F4nk1/texmesh/blob/main/LICENSE"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-outline-secondary btn-sm"
+                >
+                  GNU AGPL-3.0 License
+                </a>
+                <a
+                  href="https://github.com/F4nk1/texmesh/blob/main/NOTICE.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-outline-secondary btn-sm"
+                >
+                  NOTICE &amp; Attributions
+                </a>
+              </div>
+            </div>
+
+            <div className="text-muted" style={{ fontSize: '12px' }}>
+              <strong>Trademark Disclaimer:</strong> TeXMesh is an independent community fork and is{' '}
+              <strong>not</strong> affiliated with, sponsored by, or endorsed by Overleaf or Digital
+              Science. &ldquo;Overleaf&rdquo; and the Overleaf logo are trademarks of their
+              respective owners.
+            </div>
+          </div>
+          <div className="modal-footer">
+            <button type="button" className="btn btn-primary btn-sm" onClick={onClose}>
+              Close
             </button>
           </div>
         </div>

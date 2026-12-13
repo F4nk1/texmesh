@@ -4,8 +4,9 @@ import type { LeaderInfo, NodeDescriptor, ProjectSummary, UserProfile } from '@t
 import { EdgeApi, NodeApi } from '../../net/api.js';
 import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 import type { OverleafPreferences } from '../../overleaf/preferences.js';
-import overleafLogoGreen from '../../overleaf/img/ol-brand/overleaf-green.svg';
-import overleafLogoWhite from '../../overleaf/img/ol-brand/overleaf-white.svg';
+import texmeshLogoLight from '../../overleaf/img/texmesh-brand/texmesh-logo-light.svg';
+import texmeshLogoDark from '../../overleaf/img/texmesh-brand/texmesh-logo-dark.svg';
+import { AboutLegalModal } from '../panels/IdeModals.js';
 
 export interface DashboardProps {
   edgeUrl: string;
@@ -50,6 +51,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   const [showInviteUserModal, setShowInviteUserModal] = useState(false);
   const [regInviteCode, setRegInviteCode] = useState<string | null>(null);
+  const [showLegal, setShowLegal] = useState(false);
 
   const zipUploadRef = useRef<HTMLInputElement>(null);
 
@@ -212,8 +214,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
         <aside className="project-list-sidebar-wrapper-react d-none d-md-flex">
           <div className="ds-nav-page-switcher-logo">
             <img
-              src={prefs.overallTheme === 'dark' ? overleafLogoWhite : overleafLogoGreen}
-              alt="Overleaf"
+              src={prefs.overallTheme === 'dark' ? texmeshLogoDark : texmeshLogoLight}
+              alt="TeXMesh"
             />
           </div>
 
@@ -372,6 +374,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   <span className="ds-nav-page-switcher-item-label">Invite team member</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                className="ds-nav-page-switcher-item"
+                onClick={() => setShowLegal(true)}
+              >
+                <MaterialIcon type="gavel" style={{ fontSize: '20px' }} />
+                <span className="ds-nav-page-switcher-item-label">About &amp; License</span>
+              </button>
 
               <div className="d-flex align-items-center justify-content-between px-2 pt-1">
                 <div className="min-w-0">
@@ -672,10 +683,32 @@ export const Dashboard: React.FC<DashboardProps> = ({
                   </div>
                 )}
               </main>
+              <footer className="mt-4 pt-3 border-top text-muted" style={{ fontSize: '12px', borderColor: 'var(--border-divider-themed)' }}>
+                TeXMesh (GNU AGPLv3) — Independent community fork derived from Overleaf CE · Not
+                affiliated with Overleaf / Digital Science ·{' '}
+                <a
+                  href="https://github.com/F4nk1/texmesh"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Corresponding Source
+                </a>{' '}
+                ·{' '}
+                <button
+                  type="button"
+                  className="btn btn-link btn-sm p-0 align-baseline"
+                  style={{ fontSize: '12px' }}
+                  onClick={() => setShowLegal(true)}
+                >
+                  Legal &amp; Attribution
+                </button>
+              </footer>
             </div>
           </div>
         </div>
       </div>
+
+      {showLegal && <AboutLegalModal onClose={() => setShowLegal(false)} />}
 
       {/* New Project Modal */}
       {showNewProjectModal && (

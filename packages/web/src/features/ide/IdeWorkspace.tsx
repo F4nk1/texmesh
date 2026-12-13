@@ -27,7 +27,7 @@ import { PdfViewer } from '../pdf/PdfViewer.js';
 import { CommentsPanel } from '../panels/CommentsPanel.js';
 import { HistoryPanel } from '../panels/HistoryPanel.js';
 import { ShareModal } from '../panels/ShareModal.js';
-import { HotkeysModal, SettingsModal, WordCountModal } from '../panels/IdeModals.js';
+import { AboutLegalModal, HotkeysModal, SettingsModal, WordCountModal } from '../panels/IdeModals.js';
 
 export interface IdeWorkspaceProps {
   edgeUrl: string;
@@ -84,6 +84,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
   const [showSettings, setShowSettings] = useState(false);
   const [showHotkeys, setShowHotkeys] = useState(false);
   const [showWordCount, setShowWordCount] = useState(false);
+  const [showLegal, setShowLegal] = useState(false);
 
   const [comments, setComments] = useState<CommentThread[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([]);
@@ -821,7 +822,7 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                 Help
               </button>
               {openMenu === 'help' && (
-                <ul className="dropdown-menu show" style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '180px' }}>
+                <ul className="dropdown-menu show" style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '210px' }}>
                   <li>
                     <button
                       type="button"
@@ -832,6 +833,32 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
                       }}
                     >
                       Keyboard shortcuts
+                    </button>
+                  </li>
+                  <li>
+                    <hr className="dropdown-divider" />
+                  </li>
+                  <li>
+                    <a
+                      className="dropdown-item"
+                      href="https://github.com/F4nk1/texmesh"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setOpenMenu(null)}
+                    >
+                      Source code (GitHub)
+                    </a>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      className="dropdown-item"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        setShowLegal(true);
+                      }}
+                    >
+                      About TeXMesh &amp; License
                     </button>
                   </li>
                 </ul>
@@ -1451,6 +1478,8 @@ export const IdeWorkspace: React.FC<IdeWorkspaceProps> = ({
       )}
 
       {showHotkeys && <HotkeysModal onClose={() => setShowHotkeys(false)} />}
+
+      {showLegal && <AboutLegalModal onClose={() => setShowLegal(false)} />}
 
       {showWordCount && (
         <WordCountModal

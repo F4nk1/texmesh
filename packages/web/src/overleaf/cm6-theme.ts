@@ -53,8 +53,8 @@ export const OVERLEAF_EDITOR_THEMES: Array<{
   dark: boolean;
   def: Cm6ThemeDef;
 }> = [
-  { id: 'overleaf', label: 'Overleaf (Light)', dark: false, def: overleafLightJson as unknown as Cm6ThemeDef },
-  { id: 'overleaf_dark', label: 'Overleaf Dark', dark: true, def: overleafDarkJson as unknown as Cm6ThemeDef },
+  { id: 'overleaf', label: 'TeXMesh Light (Classic)', dark: false, def: overleafLightJson as unknown as Cm6ThemeDef },
+  { id: 'overleaf_dark', label: 'TeXMesh Dark (Classic)', dark: true, def: overleafDarkJson as unknown as Cm6ThemeDef },
   { id: 'textmate', label: 'TextMate', dark: false, def: textmateJson as unknown as Cm6ThemeDef },
   { id: 'github', label: 'GitHub', dark: false, def: githubJson as unknown as Cm6ThemeDef },
   { id: 'xcode', label: 'Xcode', dark: false, def: xcodeJson as unknown as Cm6ThemeDef },
