@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "allowJs": true,
+    "checkJs": false,
+    "noUncheckedIndexedAccess": false,
+    "composite": true
+  },
+  "include": ["src/**/*"],
+  "exclude": [
+    "src/lezer-latex/*.mjs",
+    "src/lezer-bibtex/*.mjs"
+  ]
+}

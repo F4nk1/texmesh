@@ -1,0 +1,47 @@
+services:
+  texmesh-node:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      # Cambia a `lite` si esta máquina NO compilará LaTeX
+      target: ${TEXMESH_DOCKER_TARGET:-texlive}
+    container_name: texmesh-node
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      - texmesh-data:/data
+    environment:
+      - PORT=3000
+      - HOST=0.0.0.0
+      - DATA_DIR=/data
+      - EDGE_URL=${EDGE_URL:?Define EDGE_URL en .env}
+      - PUBLIC_URL=${PUBLIC_URL:-http://127.0.0.1:3000}
+      - NODE_ID=${NODE_ID:-}
+      - NODE_AUTH_TOKEN=${NODE_AUTH_TOKEN:-}
+      - CAN_LEAD=${CAN_LEAD:-true}
+      - SHARE_COMPILER=${SHARE_COMPILER:-true}
+      - SANDBOX_DRIVER=${SANDBOX_DRIVER:-bwrap}
+      - MAX_CONCURRENT_COMPILES=${MAX_CONCURRENT_COMPILES:-2}
+      - COMPILE_TIMEOUT_MS=${COMPILE_TIMEOUT_MS:-60000}
+      - HEARTBEAT_INTERVAL_MS=${HEARTBEAT_INTERVAL_MS:-20000}
+      - LEADER_LEASE_TTL_MS=${LEADER_LEASE_TTL_MS:-60000}
+    # Necesario para que Bubblewrap (bwrap) cree mount/net/pid namespaces aislados dentro del contenedor
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+
+  # Conecta este nodo al pool público bajo tu dominio sin abrir puertos en el router:
+  #   docker compose -f deploy/docker-compose.yml --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: texmesh-tunnel
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    network_mode: "service:texmesh-node"
+    command: tunnel run --token ${CF_TUNNEL_TOKEN:?Define CF_TUNNEL_TOKEN en .env}
+    depends_on:
+      - texmesh-node
+
+volumes:
+  texmesh-data:

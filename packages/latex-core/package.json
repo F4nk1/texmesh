@@ -1,0 +1,33 @@
+{
+  "name": "@texmesh/latex-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "generate:grammars": "node scripts/generate-grammars.mjs",
+    "build": "npm run generate:grammars && tsc -p tsconfig.json && node scripts/copy-generated.mjs",
+    "typecheck": "npm run generate:grammars && tsc -p tsconfig.json --noEmit",
+    "test": "npm run generate:grammars && vitest run"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.18.4",
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/state": "^6.5.2",
+    "@lezer/common": "^1.2.3",
+    "@lezer/highlight": "^1.2.1",
+    "@lezer/lr": "^1.4.2",
+    "@texmesh/protocol": "*"
+  },
+  "devDependencies": {
+    "@lezer/generator": "^1.7.3"
+  }
+}

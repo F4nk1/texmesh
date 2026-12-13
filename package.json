@@ -1,0 +1,29 @@
+{
+  "name": "texmesh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "generate:grammars": "npm run generate:grammars -w @texmesh/latex-core",
+    "build": "npm run build -w @texmesh/protocol && npm run build -w @texmesh/latex-core && npm run build -w @texmesh/edge && npm run build -w @texmesh/node && npm run build -w @texmesh/web",
+    "typecheck": "npm run generate:grammars && npm run typecheck -w @texmesh/protocol && npm run typecheck -w @texmesh/latex-core && npm run typecheck -w @texmesh/edge && npm run typecheck -w @texmesh/node && npm run typecheck -w @texmesh/web",
+    "test": "npm run test -w @texmesh/protocol && npm run test -w @texmesh/latex-core && npm run test -w @texmesh/edge && npm run test -w @texmesh/node && npm run test -w @texmesh/web",
+    "dev:edge": "npm run dev:mock -w @texmesh/edge",
+    "dev:node": "npm run dev -w @texmesh/node",
+    "dev:web": "npm run dev -w @texmesh/web",
+    "start": "npm run start -w @texmesh/node"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^5.1.2"
+  }
+}
