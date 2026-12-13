@@ -56,16 +56,16 @@ Si quieres que el Worker cree túneles y subdominios `node-<alias>.tudominio.com
 
 ---
 
-## Paso 2 — Frontend SPA en Cloudflare Pages (`packages/web`)
+## Paso 2 — Frontend SPA en Cloudflare Workers Static Assets (`packages/web`)
 
-Desde la raíz del repositorio:
+Desde la raíz del repositorio (tráfico estático gratuito ilimitado + DNS/SSL automático):
 
 ```bash
-VITE_EDGE_URL=https://edge.tudominio.com npm run build -w @texmesh/web
-npx wrangler pages deploy packages/web/dist --project-name texmesh-web
+VITE_EDGE_URL=https://edge.cocorium.online npm run build -w @texmesh/web
+npx wrangler deploy --config packages/web/wrangler.toml
 ```
 
-En **Cloudflare Pages → texmesh-web → Custom Domains**, vincula **`latex.tudominio.com`**.
+Esto publica `packages/web/dist` y vincula automáticamente el dominio personalizado configurado en `packages/web/wrangler.toml` (`https://latex.cocorium.online`).
 
 ---
 

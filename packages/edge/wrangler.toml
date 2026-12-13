@@ -1,6 +1,11 @@
 name = "texmesh-edge"
 main = "src/worker.ts"
 compatibility_date = "2025-04-01"
+account_id = "3f1133d02457e7a8c0cba7430e5cdaab"
+
+routes = [
+  { pattern = "edge.cocorium.online", custom_domain = true, zone_name = "cocorium.online" }
+]
 
 [vars]
 MAX_USERS = "50"
@@ -9,4 +14,4 @@ LEADER_LEASE_TTL_MS = "60000"
 [[d1_databases]]
 binding = "DB"
 database_name = "texmesh-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "d5dc7042-a279-4ab8-98ed-aee2cdd1cb15"
