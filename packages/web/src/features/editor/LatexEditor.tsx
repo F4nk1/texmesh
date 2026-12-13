@@ -1,121 +1,136 @@
-import React, { useEffect, useImperativeHandle, useRef, forwardRef } from 'react';
-import type * as Y from 'yjs';
-import type { Awareness } from 'y-protocols/awareness';
-import { yCollab } from 'y-codemirror.next';
-import { EditorState, type Extension } from '@codemirror/state';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { EditorState, Compartment } from '@codemirror/state';
 import {
   EditorView,
+  keymap,
   lineNumbers,
   highlightActiveLine,
   highlightActiveLineGutter,
-  keymap,
   drawSelection,
+  rectangularSelection,
 } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  undo,
+  redo,
+} from '@codemirror/commands';
 import {
   bracketMatching,
   foldGutter,
   foldKeymap,
-  HighlightStyle,
-  syntaxHighlighting,
+  indentOnInput,
 } from '@codemirror/language';
-import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete';
-import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
-import { tags as t } from '@lezer/highlight';
+import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
+import { searchKeymap, openSearchPanel, highlightSelectionMatches } from '@codemirror/search';
+import { yCollab } from 'y-codemirror.next';
+import type * as Y from 'yjs';
+import type { Awareness } from 'y-protocols/awareness';
 import { bibtexSupport, latexSupport } from '@texmesh/latex-core';
+import {
+  buildOverleafEditorTheme,
+  editorThemeCompartment,
+} from '../../overleaf/cm6-theme.js';
+import type { OverleafPreferences } from '../../overleaf/preferences.js';
+import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 
 export interface LatexEditorHandle {
-  jumpToLine(line: number): void;
-  getCursorLine(): { line: number; column: number };
-  getSelectionRange(): { from: number; to: number; text: string };
+  jumpToLine: (line: number) => void;
+  getCursorLine: () => { line: number; column: number };
+  getSelectionRange: () => { from: number; to: number; text: string };
+  insertSnippet: (before: string, after?: string, placeholder?: string) => void;
+  execUndo: () => void;
+  execRedo: () => void;
+  execFind: () => void;
+  execSelectAll: () => void;
 }
 
 export interface LatexEditorProps {
   ytext: Y.Text;
   awareness: Awareness;
   filePath: string;
-  readOnly: boolean;
+  readOnly?: boolean;
+  prefs: OverleafPreferences;
   getLabels: () => string[];
   getBibKeys: () => string[];
-  onCompileShortcut?: () => void;
+  onCompileShortcut: () => void;
   onContentChange?: (text: string) => void;
+  onAddComment?: () => void;
 }
 
-const latexDarkHighlight = HighlightStyle.define([
-  { tag: t.keyword, color: '#c084fc', fontWeight: '600' },
-  { tag: t.tagName, color: '#38bdf8' },
-  { tag: t.attributeValue, color: '#34d399' },
-  { tag: t.typeName, color: '#fbbf24' },
-  { tag: t.string, color: '#f472b6' },
-  { tag: t.comment, color: '#64748b', fontStyle: 'italic' },
-  { tag: t.number, color: '#fb923c' },
-  { tag: t.brace, color: '#94a3b8' },
-  { tag: t.squareBracket, color: '#94a3b8' },
-  { tag: t.literal, color: '#a78bfa' },
-  { tag: t.link, color: '#60a5fa', textDecoration: 'underline' },
-  { tag: t.url, color: '#60a5fa' },
-]);
+const wrapCompartment = new Compartment();
+const closeBracketsCompartment = new Compartment();
 
-const darkEditorTheme = EditorView.theme(
-  {
-    '&': {
-      height: '100%',
-      backgroundColor: '#0b1120',
-      color: '#e2e8f0',
-      fontSize: '13.5px',
-    },
-    '.cm-content': {
-      padding: '12px 0',
-      caretColor: '#38bdf8',
-    },
-    '.cm-gutters': {
-      backgroundColor: '#070b14',
-      color: '#475569',
-      borderRight: '1px solid #1e293b',
-    },
-    '.cm-activeLine': {
-      backgroundColor: '#1e293b44',
-    },
-    '.cm-activeLineGutter': {
-      backgroundColor: '#1e293b88',
-      color: '#cbd5e1',
-    },
-    '.cm-selectionBackground, ::selection': {
-      backgroundColor: '#0284c744',
-    },
-    '.cm-tooltip.cm-tooltip-autocomplete': {
-      backgroundColor: '#0f172a',
-      border: '1px solid #334155',
-      borderRadius: '8px',
-      overflow: 'hidden',
-    },
-    '.cm-tooltip-autocomplete ul li[aria-selected]': {
-      backgroundColor: '#0284c7',
-      color: '#ffffff',
-    },
-  },
-  { dark: true }
-);
-
-export const LatexEditor = forwardRef<LatexEditorHandle, LatexEditorProps>(
+export const LatexEditor = React.forwardRef<LatexEditorHandle, LatexEditorProps>(
   function LatexEditor(
-    { ytext, awareness, filePath, readOnly, getLabels, getBibKeys, onCompileShortcut, onContentChange },
+    {
+      ytext,
+      awareness,
+      filePath,
+      readOnly = false,
+      prefs,
+      getLabels,
+      getBibKeys,
+      onCompileShortcut,
+      onContentChange,
+      onAddComment,
+    },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
     const viewRef = useRef<EditorView | null>(null);
-    const callbacksRef = useRef({ getLabels, getBibKeys, onCompileShortcut, onContentChange });
-    callbacksRef.current = { getLabels, getBibKeys, onCompileShortcut, onContentChange };
+    const [showHeadingMenu, setShowHeadingMenu] = useState(false);
+
+    const compileRef = useRef(onCompileShortcut);
+    compileRef.current = onCompileShortcut;
+    const changeRef = useRef(onContentChange);
+    changeRef.current = onContentChange;
+    const labelsRef = useRef(getLabels);
+    labelsRef.current = getLabels;
+    const bibRef = useRef(getBibKeys);
+    bibRef.current = getBibKeys;
+
+    const insertSnippet = (before: string, after = '', placeholder = '') => {
+      const view = viewRef.current;
+      if (!view || readOnly) return;
+      const { from, to } = view.state.selection.main;
+      const selected = view.state.sliceDoc(from, to);
+      const inner = selected || placeholder;
+      const insert = `${before}${inner}${after}`;
+      view.dispatch({
+        changes: { from, to, insert },
+        selection: {
+          anchor: from + before.length,
+          head: from + before.length + inner.length,
+        },
+        scrollIntoView: true,
+      });
+      view.focus();
+    };
+
+    const insertBlock = (snippet: string) => {
+      const view = viewRef.current;
+      if (!view || readOnly) return;
+      const { from, to } = view.state.selection.main;
+      view.dispatch({
+        changes: { from, to, insert: snippet },
+        selection: { anchor: from + snippet.length },
+        scrollIntoView: true,
+      });
+      view.focus();
+    };
 
     useImperativeHandle(ref, () => ({
       jumpToLine(line: number) {
         const view = viewRef.current;
         if (!view) return;
         const clamped = Math.max(1, Math.min(line, view.state.doc.lines));
-        const lineObj = view.state.doc.line(clamped);
+        const info = view.state.doc.line(clamped);
         view.dispatch({
-          selection: { anchor: lineObj.from },
-          effects: EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+          selection: { anchor: info.from },
+          scrollIntoView: true,
         });
         view.focus();
       },
@@ -123,95 +138,127 @@ export const LatexEditor = forwardRef<LatexEditorHandle, LatexEditorProps>(
         const view = viewRef.current;
         if (!view) return { line: 1, column: 0 };
         const pos = view.state.selection.main.head;
-        const lineObj = view.state.doc.lineAt(pos);
-        return { line: lineObj.number, column: pos - lineObj.from };
+        const line = view.state.doc.lineAt(pos);
+        return { line: line.number, column: pos - line.from };
       },
       getSelectionRange() {
         const view = viewRef.current;
         if (!view) return { from: 0, to: 0, text: '' };
         const { from, to } = view.state.selection.main;
-        return { from, to, text: view.state.doc.sliceString(from, to) };
+        return { from, to, text: view.state.sliceDoc(from, to) };
+      },
+      insertSnippet,
+      execUndo() {
+        if (viewRef.current) undo(viewRef.current);
+      },
+      execRedo() {
+        if (viewRef.current) redo(viewRef.current);
+      },
+      execFind() {
+        if (viewRef.current) openSearchPanel(viewRef.current);
+      },
+      execSelectAll() {
+        const view = viewRef.current;
+        if (!view) return;
+        view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+        view.focus();
       },
     }));
 
+    // Mount CodeMirror 6 instance
     useEffect(() => {
-      if (!containerRef.current) return;
+      const host = containerRef.current;
+      if (!host) return;
 
       const isBib = filePath.toLowerCase().endsWith('.bib');
-      const isLatex = /\.(tex|sty|cls|ltx|tikz|pgf|dtx)$/i.test(filePath);
+      const isTex = /\.(tex|sty|cls|dtx|ltx)$/i.test(filePath);
 
-      const langExt: Extension[] = isBib
+      const langExts = isBib
         ? [bibtexSupport()]
-        : isLatex
+        : isTex
           ? [
               latexSupport({
-                getLabels: () => callbacksRef.current.getLabels(),
-                getBibKeys: () => callbacksRef.current.getBibKeys(),
+                getLabels: () => labelsRef.current(),
+                getBibKeys: () => bibRef.current(),
               }),
             ]
           : [];
-
-      const compileKeymap = keymap.of([
-        {
-          key: 'Mod-s',
-          run: () => {
-            callbacksRef.current.onCompileShortcut?.();
-            return true;
-          },
-        },
-        {
-          key: 'Mod-Enter',
-          run: () => {
-            callbacksRef.current.onCompileShortcut?.();
-            return true;
-          },
-        },
-      ]);
 
       const state = EditorState.create({
         doc: ytext.toString(),
         extensions: [
           lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightActiveLine(),
           foldGutter(),
           drawSelection(),
-          highlightActiveLine(),
-          highlightActiveLineGutter(),
-          highlightSelectionMatches(),
+          rectangularSelection(),
+          indentOnInput(),
           bracketMatching(),
-          closeBrackets(),
-          autocompletion(),
+          closeBracketsCompartment.of(prefs.autoCloseBrackets ? closeBrackets() : []),
+          highlightSelectionMatches(),
           history(),
-          syntaxHighlighting(latexDarkHighlight),
-          darkEditorTheme,
-          ...langExt,
-          compileKeymap,
-          keymap.of([
-            ...closeBracketsKeymap,
-            ...completionKeymap,
-            ...searchKeymap,
-            ...foldKeymap,
-            ...historyKeymap,
-            ...defaultKeymap,
-            indentWithTab,
-          ]),
-          EditorView.lineWrapping,
+          wrapCompartment.of(prefs.wordWrap ? EditorView.lineWrapping : []),
+          ...langExts,
+          yCollab(ytext, awareness),
           EditorState.readOnly.of(readOnly),
           EditorView.editable.of(!readOnly),
-          yCollab(ytext, awareness),
+          keymap.of([
+            {
+              key: 'Mod-Enter',
+              run: () => {
+                compileRef.current();
+                return true;
+              },
+            },
+            {
+              key: 'Mod-s',
+              run: () => {
+                compileRef.current();
+                return true;
+              },
+            },
+            {
+              key: 'Mod-b',
+              run: () => {
+                insertSnippet('\\textbf{', '}', 'bold text');
+                return true;
+              },
+            },
+            {
+              key: 'Mod-i',
+              run: () => {
+                insertSnippet('\\textit{', '}', 'italic text');
+                return true;
+              },
+            },
+            ...closeBracketsKeymap,
+            ...defaultKeymap,
+            ...searchKeymap,
+            ...historyKeymap,
+            ...foldKeymap,
+            indentWithTab,
+          ]),
+          editorThemeCompartment.of(
+            buildOverleafEditorTheme({
+              overallTheme: prefs.overallTheme,
+              editorThemeId: prefs.editorThemeId,
+              fontSize: prefs.fontSize,
+              fontFamily: prefs.fontFamily,
+              lineHeight: prefs.lineHeight,
+            })
+          ),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              callbacksRef.current.onContentChange?.(update.state.doc.toString());
+              changeRef.current?.(update.state.doc.toString());
             }
           }),
         ],
       });
 
-      const view = new EditorView({
-        state,
-        parent: containerRef.current,
-      });
+      const view = new EditorView({ state, parent: host });
       viewRef.current = view;
-      callbacksRef.current.onContentChange?.(ytext.toString());
+      changeRef.current?.(ytext.toString());
 
       return () => {
         view.destroy();
@@ -219,6 +266,261 @@ export const LatexEditor = forwardRef<LatexEditorHandle, LatexEditorProps>(
       };
     }, [ytext, awareness, filePath, readOnly]);
 
-    return <div ref={containerRef} className="h-full w-full overflow-hidden" />;
+    // Dynamically reconfigure Overleaf CM6 theme, font, size, lineHeight, wrap & brackets
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: [
+          editorThemeCompartment.reconfigure(
+            buildOverleafEditorTheme({
+              overallTheme: prefs.overallTheme,
+              editorThemeId: prefs.editorThemeId,
+              fontSize: prefs.fontSize,
+              fontFamily: prefs.fontFamily,
+              lineHeight: prefs.lineHeight,
+            })
+          ),
+          wrapCompartment.reconfigure(prefs.wordWrap ? EditorView.lineWrapping : []),
+          closeBracketsCompartment.reconfigure(prefs.autoCloseBrackets ? closeBrackets() : []),
+        ],
+      });
+    }, [
+      prefs.overallTheme,
+      prefs.editorThemeId,
+      prefs.fontSize,
+      prefs.fontFamily,
+      prefs.lineHeight,
+      prefs.wordWrap,
+      prefs.autoCloseBrackets,
+    ]);
+
+    return (
+      <div className="ide-redesign-editor-content d-flex flex-column h-100">
+        {prefs.showEditorToolbar && (
+          <div
+            className="ol-cm-toolbar-wrapper d-flex align-items-center justify-content-between px-2"
+            style={{
+              height: '32px',
+              backgroundColor: 'var(--editor-toolbar-bg, var(--bg-secondary-themed))',
+              borderBottom: '1px solid var(--border-divider-themed)',
+              color: 'var(--toolbar-btn-color, var(--content-primary-themed))',
+              flexShrink: 0,
+            }}
+          >
+            <div className="ol-toolbar-layout-left">
+              <div className="ol-editor-toolbar-button-group">
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  aria-disabled={readOnly}
+                  title="Undo (Ctrl+Z)"
+                  onClick={() => viewRef.current && undo(viewRef.current)}
+                >
+                  <MaterialIcon type="undo" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  aria-disabled={readOnly}
+                  title="Redo (Ctrl+Y)"
+                  onClick={() => viewRef.current && redo(viewRef.current)}
+                >
+                  <MaterialIcon type="redo" />
+                </button>
+              </div>
+
+              <div className="ol-editor-toolbar-button-group position-relative">
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  style={{ width: 'auto', padding: '0 6px', fontSize: '12px', gap: '2px' }}
+                  disabled={readOnly}
+                  title="Section heading"
+                  onClick={() => setShowHeadingMenu((v) => !v)}
+                >
+                  <span>Heading</span>
+                  <MaterialIcon type="arrow_drop_down" style={{ fontSize: '16px' }} />
+                </button>
+                {showHeadingMenu && (
+                  <>
+                    <div
+                      className="ol-dropdown-backdrop"
+                      onClick={() => setShowHeadingMenu(false)}
+                    />
+                    <ul
+                      className="dropdown-menu show"
+                      style={{ top: '100%', left: 0, zIndex: 1000, minWidth: '170px' }}
+                    >
+                      {[
+                        { label: 'Section', cmd: '\\section{', ph: 'Section Title' },
+                        { label: 'Subsection', cmd: '\\subsection{', ph: 'Subsection' },
+                        { label: 'Subsubsection', cmd: '\\subsubsection{', ph: 'Subsubsection' },
+                        { label: 'Paragraph', cmd: '\\paragraph{', ph: 'Paragraph' },
+                      ].map((h) => (
+                        <li key={h.label}>
+                          <button
+                            type="button"
+                            className="dropdown-item"
+                            onClick={() => {
+                              setShowHeadingMenu(false);
+                              insertSnippet(h.cmd, '}\n', h.ph);
+                            }}
+                          >
+                            {h.label}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </div>
+
+              <div className="ol-editor-toolbar-button-group">
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Bold (Ctrl+B)"
+                  onClick={() => insertSnippet('\\textbf{', '}', 'bold')}
+                >
+                  <MaterialIcon type="format_bold" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Italic (Ctrl+I)"
+                  onClick={() => insertSnippet('\\textit{', '}', 'italic')}
+                >
+                  <MaterialIcon type="format_italic" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Inline Math ($...$)"
+                  onClick={() => insertSnippet('$', '$', 'x^2')}
+                >
+                  <span style={{ fontFamily: '"Noto Serif", serif', fontWeight: 700, fontSize: '14px' }}>
+                    x
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Display Equation"
+                  onClick={() =>
+                    insertBlock('\n\\begin{equation}\n  E = mc^2\n\\end{equation}\n')
+                  }
+                >
+                  <MaterialIcon type="functions" />
+                </button>
+              </div>
+
+              <div className="ol-editor-toolbar-button-group">
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Insert Citation (\\cite{})"
+                  onClick={() => insertSnippet('\\cite{', '}', 'key')}
+                >
+                  <MaterialIcon type="format_quote" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Insert Cross-Reference (\\ref{})"
+                  onClick={() => insertSnippet('\\ref{', '}', 'label')}
+                >
+                  <MaterialIcon type="link" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Insert Figure"
+                  onClick={() =>
+                    insertBlock(
+                      '\n\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{assets/figure.png}\n  \\caption{Caption}\n  \\label{fig:example}\n\\end{figure}\n'
+                    )
+                  }
+                >
+                  <MaterialIcon type="image" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Insert Table"
+                  onClick={() =>
+                    insertBlock(
+                      '\n\\begin{table}[htbp]\n  \\centering\n  \\begin{tabular}{lcc}\n    \\hline\n    Column 1 & Column 2 & Column 3 \\\\\n    \\hline\n    A & B & C \\\\\n    \\hline\n  \\end{tabular}\n  \\caption{Table caption}\n  \\label{tab:example}\n\\end{table}\n'
+                    )
+                  }
+                >
+                  <MaterialIcon type="table_chart" />
+                </button>
+              </div>
+
+              <div className="ol-editor-toolbar-button-group">
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Bulleted list (itemize)"
+                  onClick={() =>
+                    insertBlock('\n\\begin{itemize}\n  \\item First item\n  \\item Second item\n\\end{itemize}\n')
+                  }
+                >
+                  <MaterialIcon type="format_list_bulleted" />
+                </button>
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  disabled={readOnly}
+                  title="Numbered list (enumerate)"
+                  onClick={() =>
+                    insertBlock(
+                      '\n\\begin{enumerate}\n  \\item First item\n  \\item Second item\n\\end{enumerate}\n'
+                    )
+                  }
+                >
+                  <MaterialIcon type="format_list_numbered" />
+                </button>
+              </div>
+            </div>
+
+            <div className="ol-toolbar-layout-right">
+              <button
+                type="button"
+                className="ol-cm-toolbar-button"
+                title="Find and Replace (Ctrl+F)"
+                onClick={() => viewRef.current && openSearchPanel(viewRef.current)}
+              >
+                <MaterialIcon type="search" />
+              </button>
+              {onAddComment && (
+                <button
+                  type="button"
+                  className="ol-cm-toolbar-button"
+                  title="Add comment"
+                  onClick={onAddComment}
+                >
+                  <MaterialIcon type="add_comment" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div ref={containerRef} style={{ flex: 1, minHeight: 0, overflow: 'hidden' }} />
+      </div>
+    );
   }
 );

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, Shield, UserPlus, UserX, X } from 'lucide-react';
 import type { PeerRole, ProjectMemberInfo } from '@texmesh/protocol';
 import { EdgeApi } from '../../net/api.js';
+import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 
 export interface ShareModalProps {
   edgeUrl: string;
@@ -21,15 +21,19 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   onClose,
 }) => {
   const [members, setMembers] = useState<ProjectMemberInfo[]>([]);
-  const [inviteCode, setInviteCode] = useState<string | null>(null);
+  const [inviteRole, setInviteRole] = useState<'EDITOR' | 'VIEWER'>('EDITOR');
+  const [generatedCode, setGeneratedCode] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isOwner = myRole === 'OWNER';
 
   const loadMembers = async () => {
     try {
-      const res = await EdgeApi.listMembers(edgeUrl, token, projectId);
-      setMembers(res.members);
+      const { members: list } = await EdgeApi.listMembers(edgeUrl, token, projectId);
+      setMembers(list);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : 'Unable to load collaborators');
     }
   };
 
@@ -37,128 +41,147 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     void loadMembers();
   }, [projectId]);
 
-  const handleInvite = async (role: 'EDITOR' | 'VIEWER') => {
+  const handleGenerateInvite = async () => {
     setError(null);
     try {
-      const { invite } = await EdgeApi.createProjectInvite(edgeUrl, token, projectId, role);
-      setInviteCode(invite.code);
+      const { invite } = await EdgeApi.createProjectInvite(edgeUrl, token, projectId, inviteRole);
+      setGeneratedCode(invite.code);
+      setCopied(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : 'Unable to generate invite code');
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-5 space-y-4 shadow-2xl">
-        <div className="flex items-center justify-between">
-          <div>
-            <h3 className="text-base font-semibold text-white">Compartir: {projectName}</h3>
-            <p className="text-xs text-slate-400">Gestión de colaboradores y permisos en Cloudflare D1</p>
+    <div className="ol-modal-overlay" role="dialog" aria-modal="true" onClick={onClose}>
+      <div className="modal-dialog modal-md" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-content">
+          <div className="modal-header">
+            <h3 className="modal-title h5 mb-0">Share “{projectName}”</h3>
+            <button type="button" className="btn-close" aria-label="Close" onClick={onClose} />
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
 
-        {error && (
-          <div className="text-xs bg-rose-950/60 border border-rose-800 text-rose-200 px-3 py-2 rounded-lg">
-            {error}
-          </div>
-        )}
+          <div className="modal-body d-flex flex-column gap-3">
+            {error && <div className="alert alert-danger py-2 mb-0 small">{error}</div>}
 
-        {myRole === 'OWNER' && (
-          <div className="space-y-2 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
-            <p className="text-xs font-medium text-slate-300">Generar código de invitación</p>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => void handleInvite('EDITOR')}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium bg-sky-600 hover:bg-sky-500 text-white cursor-pointer"
+            {isOwner && (
+              <div
+                className="p-3 rounded border"
+                style={{
+                  backgroundColor: 'var(--bg-secondary-themed)',
+                  borderColor: 'var(--border-primary-themed)',
+                }}
               >
-                <UserPlus className="w-3.5 h-3.5" /> Invitar EDITOR
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleInvite('VIEWER')}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-              >
-                <Shield className="w-3.5 h-3.5" /> Invitar VIEWER
-              </button>
-            </div>
-            {inviteCode && (
-              <div className="flex items-center justify-between gap-2 bg-slate-900 border border-sky-700/60 rounded-lg px-3 py-2 text-xs font-mono text-sky-300">
-                <span className="truncate">{inviteCode}</span>
-                <button
-                  type="button"
-                  onClick={() => void navigator.clipboard.writeText(inviteCode)}
-                  className="inline-flex items-center gap-1 text-slate-300 hover:text-white cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" /> Copiar
-                </button>
+                <div className="small fw-semibold mb-2">Invite collaborators</div>
+                <div className="d-flex gap-2">
+                  <select
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as 'EDITOR' | 'VIEWER')}
+                    className="form-select form-select-sm"
+                  >
+                    <option value="EDITOR">Can edit</option>
+                    <option value="VIEWER">Read only</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm text-nowrap"
+                    onClick={() => void handleGenerateInvite()}
+                  >
+                    Generate invite code
+                  </button>
+                </div>
+
+                {generatedCode && (
+                  <div className="input-group input-group-sm mt-2">
+                    <input
+                      type="text"
+                      readOnly
+                      className="form-control form-control-sm font-monospace"
+                      value={generatedCode}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(generatedCode);
+                        setCopied(true);
+                      }}
+                    >
+                      <MaterialIcon type={copied ? 'check' : 'content_copy'} style={{ fontSize: '15px' }} />
+                      {copied ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
-          </div>
-        )}
 
-        <div className="space-y-2">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Miembros ({members.length})
-          </p>
-          <ul className="space-y-1.5 max-h-60 overflow-auto">
-            {members.map((m) => (
-              <li
-                key={m.userId}
-                className="flex items-center justify-between gap-2 bg-slate-950/60 border border-slate-800 rounded-lg px-3 py-2 text-xs"
-              >
-                <div className="min-w-0">
-                  <p className="font-medium text-slate-200 truncate">{m.alias}</p>
-                  <p className="text-[11px] text-slate-500 truncate">{m.email}</p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {myRole === 'OWNER' && m.role !== 'OWNER' ? (
-                    <>
-                      <select
-                        value={m.role}
-                        onChange={async (e) => {
-                          await EdgeApi.updateMemberRole(
-                            edgeUrl,
-                            token,
-                            projectId,
-                            m.userId,
-                            e.target.value as 'EDITOR' | 'VIEWER'
-                          );
-                          await loadMembers();
-                        }}
-                        className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
-                      >
-                        <option value="EDITOR">EDITOR</option>
-                        <option value="VIEWER">VIEWER</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await EdgeApi.revokeMember(edgeUrl, token, projectId, m.userId);
-                          await loadMembers();
-                        }}
-                        className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer"
-                        title="Revocar acceso"
-                      >
-                        <UserX className="w-3.5 h-3.5" />
-                      </button>
-                    </>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 font-mono text-[11px]">
-                      {m.role}
-                    </span>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
+            <div>
+              <div className="small fw-semibold mb-2">Project members ({members.length})</div>
+              <ul className="list-group list-group-flush border rounded" style={{ borderColor: 'var(--border-primary-themed)' }}>
+                {members.map((m) => (
+                  <li
+                    key={m.userId}
+                    className="list-group-item d-flex align-items-center justify-content-between py-2"
+                    style={{
+                      backgroundColor: 'var(--bg-primary-themed)',
+                      color: 'var(--content-primary-themed)',
+                      borderColor: 'var(--border-divider-themed)',
+                    }}
+                  >
+                    <div>
+                      <div className="fw-semibold small">{m.alias}</div>
+                      <div className="text-muted" style={{ fontSize: '12px' }}>
+                        {m.email}
+                      </div>
+                    </div>
+                    <div className="d-flex align-items-center gap-2">
+                      {isOwner && m.role !== 'OWNER' ? (
+                        <>
+                          <select
+                            value={m.role}
+                            className="form-select form-select-sm"
+                            style={{ width: 'auto' }}
+                            onChange={async (e) => {
+                              await EdgeApi.updateMemberRole(
+                                edgeUrl,
+                                token,
+                                projectId,
+                                m.userId,
+                                e.target.value as 'EDITOR' | 'VIEWER'
+                              );
+                              void loadMembers();
+                            }}
+                          >
+                            <option value="EDITOR">Can edit</option>
+                            <option value="VIEWER">Read only</option>
+                          </select>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-outline-danger"
+                            title="Revoke access"
+                            onClick={async () => {
+                              await EdgeApi.revokeMember(edgeUrl, token, projectId, m.userId);
+                              void loadMembers();
+                            }}
+                          >
+                            <MaterialIcon type="person_remove" style={{ fontSize: '16px' }} />
+                          </button>
+                        </>
+                      ) : (
+                        <span className="badge text-bg-secondary">{m.role}</span>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
+              Done
+            </button>
+          </div>
         </div>
       </div>
     </div>

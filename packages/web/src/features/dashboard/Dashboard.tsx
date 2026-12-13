@@ -1,417 +1,830 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Plus,
-  FolderKanban,
-  LogOut,
-  Users,
-  Cpu,
-  Server,
-  Upload,
-  KeyRound,
-  Copy,
-  Trash2,
-  RefreshCw,
-} from 'lucide-react';
-import type {
-  LatexCompiler,
-  LeaderInfo,
-  NodeDescriptor,
-  ProjectSummary,
-  UserProfile,
-} from '@texmesh/protocol';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import classNames from 'classnames';
+import type { LeaderInfo, NodeDescriptor, ProjectSummary, UserProfile } from '@texmesh/protocol';
 import { EdgeApi, NodeApi } from '../../net/api.js';
+import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
+import type { OverleafPreferences } from '../../overleaf/preferences.js';
+import overleafLogoGreen from '../../overleaf/img/ol-brand/overleaf-green.svg';
+import overleafLogoWhite from '../../overleaf/img/ol-brand/overleaf-white.svg';
 
 export interface DashboardProps {
   edgeUrl: string;
   token: string;
   user: UserProfile;
   fixedNodeUrl: string | null;
+  prefs: OverleafPreferences;
+  onUpdatePrefs: (patch: Partial<OverleafPreferences>) => void;
   onOpenProject: (project: ProjectSummary) => void;
   onLogout: () => void;
 }
+
+type FilterView = 'all' | 'yours' | 'shared' | 'nodes';
 
 export const Dashboard: React.FC<DashboardProps> = ({
   edgeUrl,
   token,
   user,
   fixedNodeUrl,
+  prefs,
+  onUpdatePrefs,
   onOpenProject,
   onLogout,
 }) => {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [leader, setLeader] = useState<LeaderInfo | null>(null);
   const [nodes, setNodes] = useState<NodeDescriptor[]>([]);
-  const [newName, setNewName] = useState('');
-  const [compiler, setCompiler] = useState<LatexCompiler>('pdflatex');
-  const [membersOnly, setMembersOnly] = useState(false);
-  const [joinCode, setJoinCode] = useState('');
-  const [adminInvite, setAdminInvite] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const zipInputRef = useRef<HTMLInputElement>(null);
 
-  const refresh = async () => {
-    setLoading(true);
+  const [filter, setFilter] = useState<FilterView>('all');
+  const [searchText, setSearchText] = useState('');
+  const [showNewMenu, setShowNewMenu] = useState(false);
+
+  // Modals
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [creating, setCreating] = useState(false);
+
+  const [showJoinModal, setShowJoinModal] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+
+  const [showInviteUserModal, setShowInviteUserModal] = useState(false);
+  const [regInviteCode, setRegInviteCode] = useState<string | null>(null);
+
+  const zipUploadRef = useRef<HTMLInputElement>(null);
+
+  const refresh = useCallback(async () => {
     setError(null);
     try {
-      const [pRes, lRes, nRes] = await Promise.all([
+      const [projRes, leaderRes, nodesRes] = await Promise.all([
         EdgeApi.listProjects(edgeUrl, token),
         EdgeApi.getLeader(edgeUrl).catch(() => null),
         EdgeApi.listNodes(edgeUrl).catch(() => ({ nodes: [] })),
       ]);
-      setProjects(pRes.projects);
-      setLeader(lRes);
-      setNodes(nRes.nodes);
+      setProjects(projRes.projects);
+      setLeader(leaderRes);
+      setNodes(nodesRes.nodes);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : 'Unable to load projects');
     } finally {
       setLoading(false);
     }
-  };
+  }, [edgeUrl, token]);
 
   useEffect(() => {
     void refresh();
-  }, [edgeUrl, token]);
+  }, [refresh]);
 
-  const activeNodeUrl = fixedNodeUrl ?? leader?.leaderUrl ?? null;
+  const filteredProjects = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return projects.filter((p) => {
+      if (filter === 'yours' && p.role !== 'OWNER') return false;
+      if (filter === 'shared' && p.role === 'OWNER') return false;
+      if (q && !p.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [projects, filter, searchText]);
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
+    const name = newProjectName.trim();
+    if (!name) return;
+    setCreating(true);
     setError(null);
     try {
-      const { project } = await EdgeApi.createProject(edgeUrl, token, {
-        name: newName.trim(),
-        compiler,
-        membersOnlyReplication: membersOnly,
-      });
-      if (activeNodeUrl) {
-        const { token: projToken } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
-        await NodeApi.seed(activeNodeUrl, projToken, project.id, project.name).catch(() => {});
+      const { project } = await EdgeApi.createProject(edgeUrl, token, { name });
+      const targetNode = fixedNodeUrl || leader?.leaderUrl;
+      if (targetNode) {
+        try {
+          const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
+          await NodeApi.seed(targetNode, pTok, project.id, project.name);
+        } catch {
+          // Will seed on connect
+        }
       }
-      setNewName('');
+      setNewProjectName('');
+      setShowNewProjectModal(false);
       await refresh();
       onOpenProject(project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : 'Unable to create project');
+    } finally {
+      setCreating(false);
     }
   };
 
-  const handleImportZip = async (file: File) => {
+  const handleUploadZipProject = async (file: File) => {
+    const baseName = file.name.replace(/\.zip$/i, '').trim() || 'Imported Project';
+    setCreating(true);
     setError(null);
     try {
-      const baseName = file.name.replace(/\.zip$/i, '') || 'Proyecto Importado';
       const { project } = await EdgeApi.createProject(edgeUrl, token, { name: baseName });
-      if (activeNodeUrl) {
-        const { token: projToken } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
+      const targetNode = fixedNodeUrl || leader?.leaderUrl;
+      if (targetNode) {
+        const { token: pTok } = await EdgeApi.getProjectToken(edgeUrl, token, project.id);
         const bytes = new Uint8Array(await file.arrayBuffer());
-        await NodeApi.importZip(activeNodeUrl, projToken, project.id, bytes);
+        await NodeApi.importZip(targetNode, pTok, project.id, bytes);
       }
       await refresh();
       onOpenProject(project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : 'Unable to import ZIP project');
+    } finally {
+      setCreating(false);
     }
   };
 
-  const handleJoinInvite = async (e: React.FormEvent) => {
+  const handleJoinByCode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!joinCode.trim()) return;
     setError(null);
     try {
       const { project } = await EdgeApi.acceptProjectInvite(edgeUrl, token, joinCode.trim());
       setJoinCode('');
+      setShowJoinModal(false);
       await refresh();
-      if (project) onOpenProject(project);
+      onOpenProject(project);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : 'Invalid invite code');
     }
   };
 
+  const handleDeleteProject = async (p: ProjectSummary) => {
+    if (!window.confirm(`Delete project "${p.name}"? This cannot be undone.`)) return;
+    try {
+      await EdgeApi.deleteProject(edgeUrl, token, p.id);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete project');
+    }
+  };
+
+  const handleGenerateRegisterInvite = async () => {
+    setError(null);
+    try {
+      const { invite } = await EdgeApi.createRegisterInvite(edgeUrl, token, 10);
+      setRegInviteCode(invite.code);
+      setShowInviteUserModal(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate user invite');
+    }
+  };
+
+  const setTheme = (theme: 'light' | 'dark') => {
+    onUpdatePrefs({
+      overallTheme: theme,
+      editorThemeId:
+        theme === 'dark' && prefs.editorThemeId === 'overleaf'
+          ? 'overleaf_dark'
+          : theme === 'light' && prefs.editorThemeId === 'overleaf_dark'
+            ? 'overleaf'
+            : prefs.editorThemeId,
+    });
+  };
+
+  const titleLabel =
+    filter === 'all'
+      ? 'All projects'
+      : filter === 'yours'
+        ? 'Your projects'
+        : filter === 'shared'
+          ? 'Shared with you'
+          : 'Cluster nodes';
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col overflow-auto">
-      <header className="border-b border-slate-800 bg-slate-900/90 px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center font-bold text-sm text-white">
-            TX
-          </div>
-          <div>
-            <h1 className="text-base font-bold text-white">TeXMesh</h1>
-            <p className="text-xs text-slate-400">
-              {user.alias} ({user.email}) {user.isAdmin ? '· Admin' : ''}
-            </p>
-          </div>
-        </div>
+    <div className="project-ds-nav-page ds-nav-hides-top-navbar">
+      {showNewMenu && <div className="ol-dropdown-backdrop" onClick={() => setShowNewMenu(false)} />}
 
-        <div className="flex flex-wrap items-center gap-2.5 text-xs">
-          <span
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border ${
-              activeNodeUrl
-                ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
-                : 'bg-amber-950/60 border-amber-700/60 text-amber-300'
-            }`}
-          >
-            <Server className="w-3.5 h-3.5" />
-            {fixedNodeUrl
-              ? 'Nodo Local (localhost)'
-              : leader?.leaderNodeId
-                ? `Líder: ${leader.leaderNodeId} (T${leader.term})`
-                : '0 Hosts activos (Offline)'}
-          </span>
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-300">
-            <Cpu className="w-3.5 h-3.5 text-sky-400" />
-            {leader?.compileWorkersCount ?? 0} Compiladores
-          </span>
-          <button
-            type="button"
-            onClick={() => void refresh()}
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-            title="Actualizar estado"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onLogout}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" /> Salir
-          </button>
-        </div>
-      </header>
+      <input
+        ref={zipUploadRef}
+        type="file"
+        accept=".zip"
+        className="d-none"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleUploadZipProject(f);
+          e.target.value = '';
+        }}
+      />
 
-      <main className="max-w-6xl w-full mx-auto p-6 grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-6">
-        {/* Lista de proyectos */}
-        <section className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-lg font-semibold text-white flex items-center gap-2">
-              <FolderKanban className="w-5 h-5 text-sky-400" /> Tus Proyectos ({projects.length})
-            </h2>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => zipInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" /> Importar .zip
-              </button>
-              <input
-                ref={zipInputRef}
-                type="file"
-                accept=".zip"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void handleImportZip(f);
-                  e.target.value = '';
-                }}
-              />
-            </div>
-          </div>
-
-          {error && (
-            <div className="text-xs bg-rose-950/70 border border-rose-800 text-rose-200 px-3.5 py-2.5 rounded-xl">
-              {error}
-            </div>
-          )}
-
-          {loading ? (
-            <p className="text-sm text-slate-500 py-10 text-center">Cargando proyectos...</p>
-          ) : projects.length === 0 ? (
-            <div className="border border-dashed border-slate-800 rounded-2xl p-10 text-center text-slate-500 text-sm">
-              Todavía no tienes proyectos. Crea uno a la derecha o únete con un código de invitación.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {projects.map((p) => (
-                <div
-                  key={p.id}
-                  className="group bg-slate-900/80 border border-slate-800 hover:border-sky-600/60 rounded-xl p-4 flex flex-col justify-between gap-3 transition-colors"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenProject(p)}
-                      className="text-left flex-1 cursor-pointer"
-                    >
-                      <h3 className="font-semibold text-white group-hover:text-sky-300 transition-colors">
-                        {p.name}
-                      </h3>
-                      <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-                        {p.mainFile} · {p.compiler}
-                      </p>
-                    </button>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                      {p.role}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-800/80">
-                    <span>{new Date(p.updatedAt).toLocaleDateString()}</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onOpenProject(p)}
-                        className="text-sky-400 hover:text-sky-300 font-medium cursor-pointer"
-                      >
-                        Abrir IDE →
-                      </button>
-                      {p.role === 'OWNER' && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            if (!window.confirm(`¿Eliminar "${p.name}" permanentemente?`)) return;
-                            await EdgeApi.deleteProject(edgeUrl, token, p.id);
-                            await refresh();
-                          }}
-                          className="p-1 rounded hover:bg-slate-800 text-slate-500 hover:text-rose-400 cursor-pointer"
-                          title="Eliminar proyecto"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* Barra lateral: Crear, Invitaciones y Clúster */}
-        <aside className="space-y-4">
-          <form
-            onSubmit={handleCreate}
-            className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3"
-          >
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <Plus className="w-4 h-4 text-sky-400" /> Nuevo Proyecto LaTeX
-            </h3>
-            <input
-              type="text"
-              required
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder="Ej. Artículo IEEE 2026"
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+      <div className="project-list-wrapper">
+        {/* Authentic Overleaf Left Sidebar */}
+        <aside className="project-list-sidebar-wrapper-react d-none d-md-flex">
+          <div className="ds-nav-page-switcher-logo">
+            <img
+              src={prefs.overallTheme === 'dark' ? overleafLogoWhite : overleafLogoGreen}
+              alt="Overleaf"
             />
-            <select
-              value={compiler}
-              onChange={(e) => setCompiler(e.target.value as LatexCompiler)}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200"
-            >
-              <option value="pdflatex">pdfLaTeX (Estándar)</option>
-              <option value="xelatex">XeLaTeX (Fuentes sistema / Unicode)</option>
-              <option value="lualatex">LuaLaTeX</option>
-            </select>
-            <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={membersOnly}
-                onChange={(e) => setMembersOnly(e.target.checked)}
-              />
-              Replicar solo en nodos de miembros
-            </label>
-            <button
-              type="submit"
-              className="w-full py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer"
-            >
-              Crear y Abrir
-            </button>
-          </form>
+          </div>
 
-          <form
-            onSubmit={handleJoinInvite}
-            className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5"
-          >
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <Users className="w-4 h-4 text-emerald-400" /> Unirse a un Proyecto
-            </h3>
-            <input
-              type="text"
-              value={joinCode}
-              onChange={(e) => setJoinCode(e.target.value)}
-              placeholder="Código prj_..."
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
-            />
+          <div className="new-project-dropdown dropdown position-relative">
             <button
-              type="submit"
-              disabled={!joinCode.trim()}
-              className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
+              type="button"
+              className="btn btn-primary w-100 d-flex align-items-center justify-content-center gap-2"
+              onClick={() => setShowNewMenu((v) => !v)}
             >
-              Aceptar invitación
+              <MaterialIcon type="add" style={{ fontSize: '18px' }} />
+              <span>New project</span>
             </button>
-          </form>
-
-          {user.isAdmin && (
-            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2.5">
-              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-amber-400" /> Admin (≤ 50 usuarios)
-              </h3>
-              <button
-                type="button"
-                onClick={async () => {
-                  const { invite } = await EdgeApi.createRegisterInvite(edgeUrl, token, 10);
-                  setAdminInvite(invite.code);
-                }}
-                className="w-full py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer"
+            {showNewMenu && (
+              <ul
+                className="dropdown-menu show"
+                style={{ top: 'calc(100% - 8px)', left: 'var(--spacing-05)', right: 'var(--spacing-08)', zIndex: 1000 }}
               >
-                Generar código de registro
-              </button>
-              {adminInvite && (
-                <div className="flex items-center justify-between gap-2 bg-slate-950 border border-amber-700/60 rounded-lg px-2.5 py-1.5 text-xs font-mono text-amber-300">
-                  <span className="truncate">{adminInvite}</span>
+                <li>
                   <button
                     type="button"
-                    onClick={() => void navigator.clipboard.writeText(adminInvite)}
-                    className="text-slate-300 hover:text-white cursor-pointer"
+                    className="dropdown-item d-flex align-items-center gap-2"
+                    onClick={() => {
+                      setShowNewMenu(false);
+                      setShowNewProjectModal(true);
+                    }}
                   >
-                    <Copy className="w-3.5 h-3.5" />
+                    <MaterialIcon type="note_add" style={{ fontSize: '18px' }} />
+                    Blank project
                   </button>
-                </div>
-              )}
-              <div className="pt-2 border-t border-slate-800 space-y-1 text-[11px] text-slate-400">
-                <p className="font-semibold text-slate-300">Tu token para nodo local (.env):</p>
-                <button
-                  type="button"
-                  onClick={() => void navigator.clipboard.writeText(token)}
-                  className="w-full text-left font-mono truncate px-2 py-1 rounded bg-slate-950 border border-slate-800 hover:border-slate-700 text-sky-400 cursor-pointer"
-                  title="Copiar NODE_AUTH_TOKEN"
-                >
-                  Copiar NODE_AUTH_TOKEN
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Nodos activos en el Pool */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Pool de Nodos Activos ({nodes.length})
-            </h3>
-            {nodes.length === 0 ? (
-              <p className="text-xs text-slate-500">Sin nodos reportando al Edge todavía.</p>
-            ) : (
-              <ul className="space-y-1.5 text-xs">
-                {nodes.map((n) => (
-                  <li
-                    key={n.nodeId}
-                    className="flex items-center justify-between bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5"
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    className="dropdown-item d-flex align-items-center gap-2"
+                    onClick={() => {
+                      setShowNewMenu(false);
+                      zipUploadRef.current?.click();
+                    }}
                   >
-                    <span className="font-mono text-slate-200 truncate">
-                      {n.nodeId}
-                      {leader?.leaderNodeId === n.nodeId ? ' ★' : ''}
-                    </span>
-                    <span className="text-[10px] text-slate-400 shrink-0">
-                      {n.hasTexlive && n.shareCompiler ? 'TeXLive ✓' : 'Sync'}
-                    </span>
-                  </li>
-                ))}
+                    <MaterialIcon type="upload_file" style={{ fontSize: '18px' }} />
+                    Upload project (.zip)
+                  </button>
+                </li>
+                <li>
+                  <hr className="dropdown-divider" />
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    className="dropdown-item d-flex align-items-center gap-2"
+                    onClick={() => {
+                      setShowNewMenu(false);
+                      setShowJoinModal(true);
+                    }}
+                  >
+                    <MaterialIcon type="group_add" style={{ fontSize: '18px' }} />
+                    Join with invite code
+                  </button>
+                </li>
               </ul>
             )}
           </div>
+
+          <nav aria-label="Projects navigation">
+            <div className="project-list-sidebar-scroll">
+              <ul className="project-list-filters list-unstyled">
+                <li className={classNames({ active: filter === 'all' })}>
+                  <button
+                    type="button"
+                    className="sidebar-filter-button sidebar-filter-button-with-icon gap-2"
+                    onClick={() => setFilter('all')}
+                  >
+                    <MaterialIcon type="folder" style={{ fontSize: '20px' }} />
+                    <span>All projects</span>
+                  </button>
+                </li>
+                <li className={classNames({ active: filter === 'yours' })}>
+                  <button
+                    type="button"
+                    className="sidebar-filter-button sidebar-filter-button-with-icon gap-2"
+                    onClick={() => setFilter('yours')}
+                  >
+                    <MaterialIcon type="person" style={{ fontSize: '20px' }} />
+                    <span>Your projects</span>
+                  </button>
+                </li>
+                <li className={classNames({ active: filter === 'shared' })}>
+                  <button
+                    type="button"
+                    className="sidebar-filter-button sidebar-filter-button-with-icon gap-2"
+                    onClick={() => setFilter('shared')}
+                  >
+                    <MaterialIcon type="group" style={{ fontSize: '20px' }} />
+                    <span>Shared with you</span>
+                  </button>
+                </li>
+
+                <hr />
+
+                <li className={classNames({ active: filter === 'nodes' })}>
+                  <button
+                    type="button"
+                    className="sidebar-filter-button sidebar-filter-button-with-icon gap-2 justify-content-between"
+                    onClick={() => setFilter('nodes')}
+                  >
+                    <span className="d-inline-flex align-items-center gap-2">
+                      <MaterialIcon type="dns" style={{ fontSize: '20px' }} />
+                      <span>Cluster nodes</span>
+                    </span>
+                    <span className="badge text-bg-secondary">{nodes.length}</span>
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            {/* Bottom Account & Theme Controls (Overleaf DS Nav Lower Sidebar) */}
+            <div className="ds-nav-sidebar-lower show-shadow pb-3 d-flex flex-column gap-2">
+              {/* Overleaf Light / Dark Theme Toggle */}
+              <div className="theme-toggle px-2">
+                <legend>Theme</legend>
+                <div className="theme-toggle-radios">
+                  <div className="theme-toggle-radio">
+                    <input
+                      id="dash-theme-light"
+                      type="radio"
+                      name="dash-theme"
+                      checked={prefs.overallTheme === 'light'}
+                      onChange={() => setTheme('light')}
+                    />
+                    <label htmlFor="dash-theme-light" title="Light theme">
+                      <MaterialIcon type="light_mode" />
+                    </label>
+                  </div>
+                  <div className="theme-toggle-radio">
+                    <input
+                      id="dash-theme-dark"
+                      type="radio"
+                      name="dash-theme"
+                      checked={prefs.overallTheme === 'dark'}
+                      onChange={() => setTheme('dark')}
+                    />
+                    <label htmlFor="dash-theme-dark" title="Dark theme">
+                      <MaterialIcon type="dark_mode" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              {user.isAdmin && (
+                <button
+                  type="button"
+                  className="ds-nav-page-switcher-item"
+                  onClick={() => void handleGenerateRegisterInvite()}
+                >
+                  <MaterialIcon type="person_add" style={{ fontSize: '20px' }} />
+                  <span className="ds-nav-page-switcher-item-label">Invite team member</span>
+                </button>
+              )}
+
+              <div className="d-flex align-items-center justify-content-between px-2 pt-1">
+                <div className="min-w-0">
+                  <div
+                    className="small fw-semibold text-truncate"
+                    style={{ color: 'var(--content-primary-themed)' }}
+                  >
+                    {user.alias}
+                  </div>
+                  <div className="text-muted text-truncate" style={{ fontSize: '12px' }}>
+                    {user.email}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-link text-decoration-none p-1"
+                  title="Log out"
+                  onClick={onLogout}
+                >
+                  <MaterialIcon type="logout" style={{ fontSize: '20px' }} />
+                </button>
+              </div>
+            </div>
+          </nav>
         </aside>
-      </main>
+
+        {/* Main Overleaf Content Panel */}
+        <div className="project-ds-nav-content-and-messages">
+          <div className="project-ds-nav-content">
+            <div className="project-ds-nav-main">
+              <main aria-labelledby="main-content">
+                <div className="project-list-header-row d-flex align-items-center justify-content-between mb-3">
+                  <h1 id="main-content" className="project-list-title h2 mb-0">
+                    {titleLabel}
+                  </h1>
+
+                  <div className="d-flex align-items-center gap-2">
+                    <span
+                      className="small d-inline-flex align-items-center gap-1 px-2 py-1 rounded border"
+                      style={{
+                        backgroundColor: 'var(--bg-primary-themed)',
+                        borderColor: 'var(--border-primary-themed)',
+                        color: 'var(--content-secondary-themed)',
+                      }}
+                      title={
+                        fixedNodeUrl
+                          ? `Connected via local node (${fixedNodeUrl})`
+                          : leader?.leaderUrl
+                            ? `Active cluster leader: ${leader.leaderUrl}`
+                            : 'No active compile node online (offline editing available)'
+                      }
+                    >
+                      <MaterialIcon
+                        type={fixedNodeUrl || leader?.leaderUrl ? 'cloud_done' : 'cloud_off'}
+                        style={{
+                          fontSize: '16px',
+                          color:
+                            fixedNodeUrl || leader?.leaderUrl
+                              ? 'var(--content-positive-themed)'
+                              : 'var(--content-warning-themed)',
+                        }}
+                      />
+                      <span>
+                        {fixedNodeUrl
+                          ? 'Local node'
+                          : leader?.leaderNodeId
+                            ? `Host: ${leader.leaderNodeId}`
+                            : 'Offline mode'}
+                      </span>
+                    </span>
+
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-secondary d-md-none"
+                      onClick={() => setShowNewProjectModal(true)}
+                    >
+                      New project
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-secondary d-md-none"
+                      onClick={onLogout}
+                    >
+                      Log out
+                    </button>
+                  </div>
+                </div>
+
+                {error && <div className="alert alert-danger py-2 small">{error}</div>}
+
+                {filter === 'nodes' ? (
+                  <div className="card" style={{ backgroundColor: 'var(--bg-primary-themed)' }}>
+                    <div className="card-body">
+                      <div className="d-flex justify-content-between align-items-center mb-3">
+                        <h2 className="h5 mb-0">Active TeXMesh Hosts &amp; Compile Workers</h2>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                          onClick={() => void refresh()}
+                        >
+                          <MaterialIcon type="refresh" style={{ fontSize: '16px' }} />
+                          Refresh
+                        </button>
+                      </div>
+                      {nodes.length === 0 ? (
+                        <p className="text-muted small mb-0">
+                          No peer nodes are currently registered with the Edge coordinator. Run{' '}
+                          <code>npm run start:node</code> on any machine with TeX Live to join the pool.
+                        </p>
+                      ) : (
+                        <div className="table-responsive">
+                          <table className="table table-hover mb-0 align-middle">
+                            <thead>
+                              <tr>
+                                <th>Node ID</th>
+                                <th>Endpoint</th>
+                                <th>Role</th>
+                                <th>TeX Live</th>
+                                <th>Last Heartbeat</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {nodes.map((n) => (
+                                <tr key={n.nodeId}>
+                                  <td className="fw-semibold font-monospace small">{n.nodeId}</td>
+                                  <td className="small text-muted">{n.publicUrl}</td>
+                                  <td>
+                                    <span
+                                      className={`badge ${
+                                        leader?.leaderNodeId === n.nodeId
+                                          ? 'text-bg-success'
+                                          : 'text-bg-secondary'
+                                      }`}
+                                    >
+                                      {leader?.leaderNodeId === n.nodeId
+                                        ? 'LEADER'
+                                        : n.canLead
+                                          ? 'REPLICA'
+                                          : 'WORKER'}
+                                    </span>
+                                  </td>
+                                  <td className="small">
+                                    {n.hasTexlive ? (
+                                      <span className="text-success">Ready</span>
+                                    ) : (
+                                      <span className="text-muted">No TeX Live</span>
+                                    )}
+                                  </td>
+                                  <td className="small text-muted">
+                                    {new Date(n.lastSeenAt).toLocaleTimeString()}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="project-ds-nav-project-list">
+                    {/* Search + Quick Actions Row */}
+                    <div className="row g-2 align-items-center mb-3">
+                      <div className="col-md-8 col-lg-7">
+                        <div className="input-group">
+                          <span className="input-group-text">
+                            <MaterialIcon type="search" style={{ fontSize: '18px' }} />
+                          </span>
+                          <input
+                            type="search"
+                            className="form-control"
+                            placeholder="Search in all projects..."
+                            value={searchText}
+                            onChange={(e) => setSearchText(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="col-md-4 col-lg-5 d-flex justify-content-md-end gap-2">
+                        <button
+                          type="button"
+                          className="btn btn-outline-secondary btn-sm d-inline-flex align-items-center gap-1"
+                          onClick={() => setShowJoinModal(true)}
+                        >
+                          <MaterialIcon type="group_add" style={{ fontSize: '16px' }} />
+                          Join with code
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm d-inline-flex align-items-center gap-1"
+                          onClick={() => setShowNewProjectModal(true)}
+                        >
+                          <MaterialIcon type="add" style={{ fontSize: '16px' }} />
+                          New project
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Overleaf Authentic Projects Table */}
+                    {loading ? (
+                      <div className="p-5 text-center text-muted">Loading projects…</div>
+                    ) : filteredProjects.length === 0 ? (
+                      <div className="project-ds-empty-project-list border">
+                        <div className="project-ds-empty-project-list-inner">
+                          <div className="project-ds-empty-project-list-icon">
+                            <MaterialIcon type="description" />
+                          </div>
+                          <div className="project-ds-empty-project-list-title">
+                            {searchText ? 'No matching projects' : 'No projects yet'}
+                          </div>
+                          <p className="project-ds-empty-project-list-description text-muted mb-0">
+                            Create a blank LaTeX project, upload an existing ZIP archive, or join a
+                            collaborator&apos;s project with an invite code.
+                          </p>
+                          <div className="d-flex justify-content-center gap-2">
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              onClick={() => setShowNewProjectModal(true)}
+                            >
+                              Create your first project
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-outline-secondary"
+                              onClick={() => zipUploadRef.current?.click()}
+                            >
+                              Upload .zip
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className="table-responsive rounded border"
+                        style={{
+                          backgroundColor: 'var(--bg-primary-themed)',
+                          borderColor: 'var(--border-primary-themed)',
+                        }}
+                      >
+                        <table className="table table-hover project-dash-table mb-0 align-middle">
+                          <thead>
+                            <tr>
+                              <th style={{ width: '48%' }}>Title</th>
+                              <th>Owner / Role</th>
+                              <th>Compiler</th>
+                              <th>Last Modified</th>
+                              <th className="text-end">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {filteredProjects.map((p) => (
+                              <tr key={p.id}>
+                                <td className="dash-cell-name">
+                                  <a
+                                    href={`#project/${p.id}`}
+                                    className="fw-semibold text-decoration-none"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      onOpenProject(p);
+                                    }}
+                                  >
+                                    {p.name}
+                                  </a>
+                                </td>
+                                <td className="small">
+                                  {p.role === 'OWNER' ? 'You' : p.role}
+                                </td>
+                                <td className="small font-monospace text-muted">{p.compiler}</td>
+                                <td className="small text-muted">
+                                  {new Date(p.updatedAt).toLocaleString()}
+                                </td>
+                                <td className="text-end">
+                                  <button
+                                    type="button"
+                                    className="btn btn-link btn-sm"
+                                    title="Open in editor"
+                                    onClick={() => onOpenProject(p)}
+                                  >
+                                    <MaterialIcon type="open_in_new" style={{ fontSize: '18px' }} />
+                                  </button>
+                                  {p.role === 'OWNER' && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-link btn-sm text-danger"
+                                      title="Delete project"
+                                      onClick={() => void handleDeleteProject(p)}
+                                    >
+                                      <MaterialIcon type="delete" style={{ fontSize: '18px' }} />
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </main>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* New Project Modal */}
+      {showNewProjectModal && (
+        <div
+          className="ol-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShowNewProjectModal(false)}
+        >
+          <div className="modal-dialog modal-sm" onClick={(e) => e.stopPropagation()}>
+            <form className="modal-content" onSubmit={handleCreateProject}>
+              <div className="modal-header">
+                <h3 className="modal-title h5 mb-0">New Project</h3>
+                <button
+                  type="button"
+                  className="btn-close"
+                  aria-label="Close"
+                  onClick={() => setShowNewProjectModal(false)}
+                />
+              </div>
+              <div className="modal-body">
+                <label className="form-label small fw-semibold">Project Name</label>
+                <input
+                  autoFocus
+                  type="text"
+                  required
+                  className="form-control"
+                  placeholder="e.g. Research Paper 2026"
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                />
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setShowNewProjectModal(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" disabled={creating} className="btn btn-primary btn-sm">
+                  {creating ? 'Creating…' : 'Create'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Join Project Invite Modal */}
+      {showJoinModal && (
+        <div
+          className="ol-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShowJoinModal(false)}
+        >
+          <div className="modal-dialog modal-sm" onClick={(e) => e.stopPropagation()}>
+            <form className="modal-content" onSubmit={handleJoinByCode}>
+              <div className="modal-header">
+                <h3 className="modal-title h5 mb-0">Join Project</h3>
+                <button
+                  type="button"
+                  className="btn-close"
+                  aria-label="Close"
+                  onClick={() => setShowJoinModal(false)}
+                />
+              </div>
+              <div className="modal-body">
+                <label className="form-label small fw-semibold">Project Invite Code</label>
+                <input
+                  autoFocus
+                  type="text"
+                  required
+                  className="form-control font-monospace"
+                  placeholder="Paste invite code"
+                  value={joinCode}
+                  onChange={(e) => setJoinCode(e.target.value)}
+                />
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setShowJoinModal(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm">
+                  Join
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Invite User Modal */}
+      {showInviteUserModal && regInviteCode && (
+        <div
+          className="ol-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShowInviteUserModal(false)}
+        >
+          <div className="modal-dialog modal-sm" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-content">
+              <div className="modal-header">
+                <h3 className="modal-title h5 mb-0">Team Registration Invite</h3>
+                <button
+                  type="button"
+                  className="btn-close"
+                  aria-label="Close"
+                  onClick={() => setShowInviteUserModal(false)}
+                />
+              </div>
+              <div className="modal-body">
+                <p className="small text-muted">
+                  Share this invite code with teammates so they can register an account (up to 10 uses):
+                </p>
+                <div className="input-group input-group-sm">
+                  <input
+                    type="text"
+                    readOnly
+                    className="form-control font-monospace"
+                    value={regInviteCode}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-outline-secondary"
+                    onClick={() => void navigator.clipboard.writeText(regInviteCode)}
+                  >
+                    Copy
+                  </button>
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setShowInviteUserModal(false)}
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

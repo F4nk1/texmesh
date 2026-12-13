@@ -1,7 +1,7 @@
 # Componente: `@texmesh/web`
 
 **Ubicación:** `packages/web/`  
-**Stack:** Vite 6 + React 19 + TypeScript + Tailwind CSS v4 + CodeMirror 6 + `pdfjs-dist` + `yjs` / `y-indexeddb`.
+**Stack:** Vite 6 + React 19 + TypeScript + **Overleaf CE Design System (Bootstrap 5 + SCSS + Fuentes reales + Material Symbols + 16 temas CodeMirror 6 de Overleaf)** + `react-resizable-panels` + CodeMirror 6 + `pdfjs-dist` + `yjs` / `y-indexeddb`.
 
 Es una SPA estática moderna diseñada para desplegarse en **Cloudflare Pages** (siempre disponible bajo tu dominio) y servirse también directamente desde `packages/node` en **`http://localhost:3000`** para trabajo 100% offline.
 

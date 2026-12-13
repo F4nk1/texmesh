@@ -1,0 +1,231 @@
+// Overleaf Community Edition authentic stylesheets (GPL/AGPLv3)
+// Web fonts — identical to Overleaf CE
+@import '../fonts/noto-sans/noto-sans.css';
+@import '../fonts/inter/inter.css';
+@import '../fonts/dm-mono/dm-mono.css';
+@import '../fonts/source-code-pro/source-code-pro.css';
+@import '../fonts/noto-serif/noto-serif.css';
+@import '../fonts/open-dyslexic-mono/open-dyslexic-mono.css';
+@import '../fonts/lato/lato.css';
+@import '../fonts/material-symbols/material-symbols.css';
+
+// Bootstrap 5 + Overleaf foundations & variable overrides
+@import 'base/bootstrap';
+@import 'base/colors';
+
+// Overleaf DS color/theme/typography tokens
+@import 'ds/colors';
+@import 'ds/theme';
+@import 'ds/typography';
+@import 'ds/spacing';
+@import 'ds/border';
+
+// Overleaf UI components (excluding billing/recurly/upgrade-prompts/marketing)
+@import 'components/accordion';
+@import 'components/button';
+@import 'components/button-group';
+@import 'components/caret';
+@import 'components/dropdown-menu';
+@import 'components/image';
+@import 'components/notifications';
+@import 'components/system-messages';
+@import 'components/tooltip';
+@import 'components/popover';
+@import 'components/card';
+@import 'components/badge';
+@import 'components/form';
+@import 'components/icon';
+@import 'components/list-group';
+@import 'components/select';
+@import 'components/modal';
+@import 'components/nav';
+@import 'components/navbar';
+@import 'components/styled-text';
+@import 'components/table';
+@import 'components/tabs';
+@import 'components/link';
+@import 'components/loading-spinner';
+@import 'components/close-button';
+@import 'components/collapsible-file-header';
+@import 'components/radio-chip';
+@import 'components/menu-bar';
+@import 'components/invite';
+@import 'components/labeled-divider';
+@import 'components/autocomplete';
+@import 'components/word-count';
+@import 'components/editor-toolbar';
+
+// Typography, helpers, links & base
+@import 'base/typography';
+@import 'helpers/all';
+@import 'base/links';
+@import 'base/base';
+@import 'base/initial-theme';
+@import 'base/layout';
+
+// Overleaf Pages: Project List, Auth & IDE Editor (no SaaS marketing/plans/surveys)
+@import 'pages/project-list';
+@import 'pages/project-list-default';
+@import 'pages/project-list-ds-nav';
+@import 'pages/auth';
+@import 'pages/login-register';
+@import 'pages/register';
+@import 'pages/editor/ide';
+@import 'pages/editor/ide-redesign';
+@import 'pages/editor/rail';
+@import 'pages/editor/settings';
+@import 'pages/editor/toolbar';
+@import 'pages/editor/toolbar-redesign';
+@import 'pages/editor/online-users';
+@import 'pages/editor/hotkeys';
+@import 'pages/editor/left-menu';
+@import 'pages/editor/loading-screen';
+@import 'pages/editor/logs';
+@import 'pages/editor/outline';
+@import 'pages/editor/file-tree';
+@import 'pages/editor/file-view';
+@import 'pages/editor/chat';
+@import 'pages/editor/toast';
+@import 'pages/editor/history';
+@import 'pages/editor/pdf';
+@import 'pages/editor/compile-button';
+@import 'pages/editor/share';
+@import 'pages/editor/tabs';
+@import 'pages/editor/tags-input';
+@import 'pages/editor/review-panel';
+@import 'pages/editor/editor-floating-menu';
+@import 'pages/editor/table-generator';
+@import 'pages/editor/themed-tooltip';
+@import 'pages/editor/command-palette';
+
+// Small SPA root sizing & polish helpers that sit cleanly atop Overleaf styles
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+.ol-dropdown-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+}
+
+.ol-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1055;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.5);
+  padding: var(--spacing-06);
+}
+
+.ol-modal-overlay .modal-dialog {
+  width: 100%;
+  margin: 0;
+  pointer-events: auto;
+}
+
+.ol-modal-overlay .modal-content {
+  background-color: var(--bg-primary-themed);
+  color: var(--content-primary-themed);
+  border: 1px solid var(--border-primary-themed);
+}
+
+.ol-modal-overlay .modal-header {
+  border-bottom-color: var(--border-divider-themed);
+}
+
+.ol-modal-overlay .modal-footer {
+  border-top-color: var(--border-divider-themed);
+}
+
+.ide-redesign-main .panel-group-full {
+  height: 100%;
+  width: 100%;
+}
+
+.ide-rail-panel-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-primary-themed);
+  color: var(--content-primary-themed);
+  overflow: hidden;
+}
+
+// Ensure Overleaf editor resize handle renders cleanly inside react-resizable-panels
+.ide-redesign-body [data-panel-resize-handle-id] {
+  position: relative;
+  width: 8px;
+  background-color: var(--bg-secondary-themed);
+  border-left: 1px solid var(--border-divider-themed);
+  border-right: 1px solid var(--border-divider-themed);
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  z-index: 5;
+
+  &:hover,
+  &[data-resize-handle-state='drag'] {
+    background-color: var(--border-primary-themed);
+  }
+}
+
+.ide-redesign-body [data-panel-resize-handle-id].rail-resize-handle {
+  width: 4px;
+  border-left: none;
+  background-color: transparent;
+
+  &:hover,
+  &[data-resize-handle-state='drag'] {
+    background-color: var(--border-active-themed);
+  }
+}
+
+.ide-synctex-stack {
+  position: absolute;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 20;
+}
+
+.ide-synctex-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--border-primary-themed);
+  background-color: var(--bg-primary-themed);
+  color: var(--content-primary-themed);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+
+  &:hover:not(:disabled) {
+    background-color: var(--green-70);
+    border-color: var(--green-70);
+    color: var(--white);
+  }
+
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .material-symbols {
+    font-size: 16px;
+  }
+}

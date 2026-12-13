@@ -1,16 +1,7 @@
-import React, { useRef } from 'react';
-import {
-  FileCode2,
-  FileImage,
-  FileText,
-  FolderOpen,
-  Plus,
-  Trash2,
-  Upload,
-  Pencil,
-  Star,
-} from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import classNames from 'classnames';
 import type { ProjectManifestEntry } from '@texmesh/protocol';
+import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 
 export interface FileTreeProps {
   files: ProjectManifestEntry[];
@@ -19,10 +10,75 @@ export interface FileTreeProps {
   canEdit: boolean;
   onSelect: (entry: ProjectManifestEntry) => void;
   onCreateFile: (filePath: string) => void;
-  onUploadBlob: (file: File) => void;
+  onUploadBlob: (file: File) => Promise<void>;
+  onImportZip?: (file: File) => Promise<void>;
   onRename: (entry: ProjectManifestEntry) => void;
   onDelete: (entry: ProjectManifestEntry) => void;
   onSetMainFile: (filePath: string) => void;
+}
+
+interface TreeNode {
+  name: string;
+  fullPath: string;
+  isFolder: boolean;
+  entry?: ProjectManifestEntry;
+  children: TreeNode[];
+}
+
+function buildTree(files: ProjectManifestEntry[]): TreeNode[] {
+  const root: TreeNode[] = [];
+  const folderMap = new Map<string, TreeNode>();
+
+  const ensureFolder = (parts: string[]): TreeNode[] => {
+    let curList = root;
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      let folder = folderMap.get(acc);
+      if (!folder) {
+        folder = { name: part, fullPath: acc, isFolder: true, children: [] };
+        folderMap.set(acc, folder);
+        curList.push(folder);
+      }
+      curList = folder.children;
+    }
+    return curList;
+  };
+
+  for (const entry of files) {
+    const parts = entry.path.split('/').filter(Boolean);
+    const fileName = parts.pop() ?? entry.path;
+    const targetList = ensureFolder(parts);
+    targetList.push({
+      name: fileName,
+      fullPath: entry.path,
+      isFolder: false,
+      entry,
+      children: [],
+    });
+  }
+
+  const sortNodes = (nodes: TreeNode[]) => {
+    nodes.sort((a, b) => {
+      if (a.isFolder !== b.isFolder) return a.isFolder ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const n of nodes) {
+      if (n.children.length > 0) sortNodes(n.children);
+    }
+  };
+  sortNodes(root);
+  return root;
+}
+
+function getFileIcon(entry: ProjectManifestEntry): string {
+  if (entry.kind === 'blob') {
+    if (/\.(png|jpe?g|gif|svg|webp)$/i.test(entry.path)) return 'image';
+    if (/\.pdf$/i.test(entry.path)) return 'picture_as_pdf';
+    return 'insert_drive_file';
+  }
+  if (/\.bib$/i.test(entry.path)) return 'menu_book';
+  return 'description';
 }
 
 export const FileTree: React.FC<FileTreeProps> = ({
@@ -33,125 +89,326 @@ export const FileTree: React.FC<FileTreeProps> = ({
   onSelect,
   onCreateFile,
   onUploadBlob,
+  onImportZip,
   onRename,
   onDelete,
   onSetMainFile,
 }) => {
+  const [collapsed, setCollapsed] = useState(false);
+  const [closedFolders, setClosedFolders] = useState<Set<string>>(new Set());
+  const [creatingKind, setCreatingKind] = useState<'file' | 'folder' | null>(null);
+  const [newPath, setNewPath] = useState('');
+  const [menuFileId, setMenuFileId] = useState<string | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
+  const zipInputRef = useRef<HTMLInputElement>(null);
 
-  const handleNewFile = () => {
-    const name = window.prompt('Ruta del nuevo archivo (ej. chapters/intro.tex o refs.bib):', 'nuevo.tex');
-    if (name && name.trim()) {
-      onCreateFile(name.trim());
-    }
+  const tree = useMemo(() => buildTree(files), [files]);
+
+  const toggleFolder = (path: string) => {
+    setClosedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
   };
 
-  return (
-    <div className="flex flex-col h-full">
-      <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-          <FolderOpen className="w-3.5 h-3.5 text-sky-400" /> Archivos
-        </span>
-        {canEdit && (
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={handleNewFile}
-              className="p-1 rounded hover:bg-slate-800 text-slate-300 hover:text-sky-400 cursor-pointer"
-              title="Nuevo archivo de texto (.tex / .bib / .sty)"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => uploadInputRef.current?.click()}
-              className="p-1 rounded hover:bg-slate-800 text-slate-300 hover:text-amber-400 cursor-pointer"
-              title="Subir imagen o binario (CAS SHA-256)"
-            >
-              <Upload className="w-3.5 h-3.5" />
-            </button>
-            <input
-              ref={uploadInputRef}
-              type="file"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) onUploadBlob(file);
-                e.target.value = '';
-              }}
-            />
-          </div>
-        )}
-      </div>
+  const handleCreateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = newPath.trim().replace(/^\/+/, '');
+    if (!cleaned) return;
+    if (creatingKind === 'folder') {
+      const folderPath = cleaned.replace(/\/+$/, '');
+      onCreateFile(`${folderPath}/section.tex`);
+    } else {
+      onCreateFile(cleaned);
+    }
+    setNewPath('');
+    setCreatingKind(null);
+  };
 
-      <ul className="flex-1 overflow-auto p-1.5 space-y-0.5 text-xs">
-        {files.map((entry) => {
-          const isActive = entry.fileId === activeFileId;
-          const isMain = entry.path === mainFile;
-          const isTex = entry.path.toLowerCase().endsWith('.tex');
-          return (
-            <li
-              key={entry.fileId}
-              className={`group flex items-center justify-between rounded-md px-2 py-1.5 transition-colors ${
-                isActive
-                  ? 'bg-sky-600/20 text-sky-200 border border-sky-500/40'
-                  : 'text-slate-300 hover:bg-slate-800/70 border border-transparent'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => onSelect(entry)}
-                className="flex items-center gap-1.5 truncate flex-1 text-left cursor-pointer"
-              >
-                {entry.kind === 'blob' ? (
-                  <FileImage className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                ) : isTex ? (
-                  <FileCode2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                ) : (
-                  <FileText className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                )}
-                <span className="truncate font-mono">{entry.path}</span>
-                {isMain && (
-                  <span className="text-[10px] px-1 py-0.2 rounded bg-sky-900/70 text-sky-300 shrink-0">
-                    main
-                  </span>
-                )}
-              </button>
-
-              {canEdit && (
-                <div className="hidden group-hover:flex items-center gap-0.5 ml-1 shrink-0">
-                  {isTex && !isMain && (
-                    <button
-                      type="button"
-                      onClick={() => onSetMainFile(entry.path)}
-                      className="p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-amber-300 cursor-pointer"
-                      title="Establecer como archivo raíz"
-                    >
-                      <Star className="w-3 h-3" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onRename(entry)}
-                    className="p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-slate-100 cursor-pointer"
-                    title="Renombrar"
-                  >
-                    <Pencil className="w-3 h-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDelete(entry)}
-                    className="p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-rose-400 cursor-pointer"
-                    title="Eliminar"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
+  const renderNodes = (nodes: TreeNode[], depth = 0) => (
+    <ul
+      className={classNames('list-unstyled mb-0 file-tree-folder-list', {
+        'file-tree-list': depth === 0,
+      })}
+    >
+      <div className="file-tree-folder-list-inner">
+        {nodes.map((node) => {
+          if (node.isFolder) {
+            const isOpen = !closedFolders.has(node.fullPath);
+            return (
+              <li key={node.fullPath}>
+                <div
+                  className="d-flex align-items-center gap-1 px-1 rounded"
+                  style={{
+                    height: '28px',
+                    cursor: 'pointer',
+                    color: 'var(--file-tree-item-color)',
+                    fontSize: 'var(--font-size-02)',
+                  }}
+                  onClick={() => toggleFolder(node.fullPath)}
+                >
+                  <MaterialIcon
+                    type={isOpen ? 'keyboard_arrow_down' : 'keyboard_arrow_right'}
+                    style={{ fontSize: '18px' }}
+                  />
+                  <MaterialIcon
+                    type={isOpen ? 'folder_open' : 'folder'}
+                    style={{ fontSize: '18px', color: 'var(--file-tree-icon-colour)' }}
+                  />
+                  <span className="text-truncate">{node.name}</span>
                 </div>
+                {isOpen && renderNodes(node.children, depth + 1)}
+              </li>
+            );
+          }
+
+          const entry = node.entry!;
+          const selected = entry.fileId === activeFileId;
+          const isMain = entry.path === mainFile;
+
+          return (
+            <li key={entry.fileId} className="position-relative">
+              <div
+                className="d-flex align-items-center justify-content-between px-2 rounded"
+                style={{
+                  height: '28px',
+                  cursor: 'pointer',
+                  fontSize: 'var(--font-size-02)',
+                  backgroundColor: selected ? 'var(--file-tree-item-selected-bg)' : 'transparent',
+                  color: selected
+                    ? 'var(--file-tree-item-selected-color)'
+                    : 'var(--file-tree-item-color)',
+                  fontWeight: selected ? 600 : 400,
+                }}
+                onClick={() => onSelect(entry)}
+              >
+                <div className="d-flex align-items-center gap-2 min-w-0 flex-grow-1">
+                  <MaterialIcon
+                    type={getFileIcon(entry)}
+                    style={{
+                      fontSize: '18px',
+                      color: selected
+                        ? 'var(--file-tree-item-selected-color)'
+                        : 'var(--file-tree-icon-colour)',
+                    }}
+                  />
+                  <span className="text-truncate">{node.name}</span>
+                  {isMain && (
+                    <span
+                      className="badge"
+                      title="Main document"
+                      style={{
+                        fontSize: '10px',
+                        padding: '1px 5px',
+                        backgroundColor: 'var(--green-70)',
+                        color: '#fff',
+                      }}
+                    >
+                      main
+                    </span>
+                  )}
+                </div>
+
+                {canEdit && (
+                  <button
+                    type="button"
+                    className="btn btn-sm p-0 border-0 bg-transparent d-inline-flex align-items-center"
+                    style={{ color: 'inherit', opacity: 0.7 }}
+                    title="File actions"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setMenuFileId((cur) => (cur === entry.fileId ? null : entry.fileId));
+                    }}
+                  >
+                    <MaterialIcon type="more_vert" style={{ fontSize: '16px' }} />
+                  </button>
+                )}
+              </div>
+
+              {menuFileId === entry.fileId && (
+                <>
+                  <div className="ol-dropdown-backdrop" onClick={() => setMenuFileId(null)} />
+                  <ul
+                    className="dropdown-menu show"
+                    style={{ right: 4, top: '100%', left: 'auto', zIndex: 1000, minWidth: '160px' }}
+                  >
+                    <li>
+                      <button
+                        type="button"
+                        className="dropdown-item d-flex align-items-center gap-2"
+                        onClick={() => {
+                          setMenuFileId(null);
+                          onRename(entry);
+                        }}
+                      >
+                        <MaterialIcon type="edit" style={{ fontSize: '16px' }} />
+                        Rename
+                      </button>
+                    </li>
+                    {entry.kind === 'doc' && entry.path.endsWith('.tex') && !isMain && (
+                      <li>
+                        <button
+                          type="button"
+                          className="dropdown-item d-flex align-items-center gap-2"
+                          onClick={() => {
+                            setMenuFileId(null);
+                            onSetMainFile(entry.path);
+                          }}
+                        >
+                          <MaterialIcon type="star" style={{ fontSize: '16px' }} />
+                          Set as main document
+                        </button>
+                      </li>
+                    )}
+                    <li>
+                      <hr className="dropdown-divider" />
+                    </li>
+                    <li>
+                      <button
+                        type="button"
+                        className="dropdown-item text-danger d-flex align-items-center gap-2"
+                        onClick={() => {
+                          setMenuFileId(null);
+                          onDelete(entry);
+                        }}
+                      >
+                        <MaterialIcon type="delete" style={{ fontSize: '16px' }} />
+                        Delete
+                      </button>
+                    </li>
+                  </ul>
+                </>
               )}
             </li>
           );
         })}
-      </ul>
+      </div>
+    </ul>
+  );
+
+  return (
+    <div
+      className={classNames('file-tree-panel d-flex flex-column h-100', {
+        'file-tree-panel-collapsed': collapsed,
+      })}
+      style={{ backgroundColor: 'var(--file-tree-bg)' }}
+    >
+      <div className="file-tree-toolbar">
+        <button
+          type="button"
+          className="file-tree-expand-collapse-button"
+          onClick={() => setCollapsed((v) => !v)}
+        >
+          <MaterialIcon
+            type={collapsed ? 'keyboard_arrow_right' : 'keyboard_arrow_down'}
+            style={{ fontSize: '18px', marginRight: '4px' }}
+          />
+          <h4>Files</h4>
+        </button>
+
+        {canEdit && (
+          <div className="file-tree-toolbar-action-buttons">
+            <button
+              type="button"
+              className="btn btn-sm border-0 bg-transparent file-tree-toolbar-action-button"
+              title="New File"
+              onClick={() => {
+                setCollapsed(false);
+                setCreatingKind('file');
+                setNewPath('sections/intro.tex');
+              }}
+            >
+              <MaterialIcon type="note_add" style={{ fontSize: '18px' }} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm border-0 bg-transparent file-tree-toolbar-action-button"
+              title="New Folder"
+              onClick={() => {
+                setCollapsed(false);
+                setCreatingKind('folder');
+                setNewPath('chapters');
+              }}
+            >
+              <MaterialIcon type="create_new_folder" style={{ fontSize: '18px' }} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm border-0 bg-transparent file-tree-toolbar-action-button"
+              title="Upload file (image, .bib, .pdf, etc.)"
+              onClick={() => uploadInputRef.current?.click()}
+            >
+              <MaterialIcon type="upload" style={{ fontSize: '18px' }} />
+            </button>
+            {onImportZip && (
+              <button
+                type="button"
+                className="btn btn-sm border-0 bg-transparent file-tree-toolbar-action-button"
+                title="Upload project ZIP"
+                onClick={() => zipInputRef.current?.click()}
+              >
+                <MaterialIcon type="folder_zip" style={{ fontSize: '18px' }} />
+              </button>
+            )}
+            <input
+              ref={uploadInputRef}
+              type="file"
+              className="d-none"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void onUploadBlob(file);
+                e.target.value = '';
+              }}
+            />
+            {onImportZip && (
+              <input
+                ref={zipInputRef}
+                type="file"
+                accept=".zip"
+                className="d-none"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void onImportZip(file);
+                  e.target.value = '';
+                }}
+              />
+            )}
+          </div>
+        )}
+      </div>
+
+      {!collapsed && creatingKind && (
+        <form onSubmit={handleCreateSubmit} className="px-2 pb-2">
+          <div className="input-group input-group-sm">
+            <input
+              autoFocus
+              type="text"
+              className="form-control form-control-sm"
+              placeholder={creatingKind === 'folder' ? 'Folder name' : 'sections/intro.tex'}
+              value={newPath}
+              onChange={(e) => setNewPath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setCreatingKind(null);
+              }}
+            />
+            <button type="submit" className="btn btn-primary btn-sm">
+              Create
+            </button>
+          </div>
+        </form>
+      )}
+
+      {!collapsed && (
+        <div className="flex-grow-1 overflow-auto pe-2 pb-2">
+          {tree.length === 0 ? (
+            <div className="px-3 py-3 small text-muted">No files yet.</div>
+          ) : (
+            renderNodes(tree, 0)
+          )}
+        </div>
+      )}
     </div>
   );
 };

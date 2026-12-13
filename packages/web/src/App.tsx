@@ -6,23 +6,42 @@ import {
   saveStoredSession,
   type StoredSession,
 } from './net/api.js';
+import {
+  applyDocumentTheme,
+  loadPreferences,
+  savePreferences,
+  type OverleafPreferences,
+} from './overleaf/preferences.js';
 import { AuthScreen } from './features/auth/AuthScreen.js';
 import { Dashboard } from './features/dashboard/Dashboard.js';
 import { IdeWorkspace } from './features/ide/IdeWorkspace.js';
 
 export function App() {
   const [session, setSession] = useState<StoredSession>(() => loadStoredSession());
+  const [prefs, setPrefs] = useState<OverleafPreferences>(() => loadPreferences());
   const [fixedNodeUrl, setFixedNodeUrl] = useState<string | null>(null);
   const [localNodeBanner, setLocalNodeBanner] = useState<string | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectSummary | null>(null);
+
+  useEffect(() => {
+    applyDocumentTheme(prefs.overallTheme);
+  }, [prefs.overallTheme]);
+
+  const handleUpdatePrefs = (patch: Partial<OverleafPreferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  };
 
   useEffect(() => {
     void detectServingNode().then((detected) => {
       if (!detected) return;
       setFixedNodeUrl(detected.url);
       setLocalNodeBanner(
-        `Nodo local detectado (${detected.health.nodeId} · ${detected.health.role}${
-          detected.health.hasTexlive ? ' · TeXLive listo' : ''
+        `Local node detected (${detected.health.nodeId} · ${detected.health.role}${
+          detected.health.hasTexlive ? ' · TeX Live ready' : ''
         })`
       );
       if (detected.health.edgeUrl && !session.token) {
@@ -49,6 +68,12 @@ export function App() {
       <AuthScreen
         initialEdgeUrl={session.edgeUrl}
         localNodeBanner={localNodeBanner}
+        overallTheme={prefs.overallTheme}
+        onToggleTheme={() =>
+          handleUpdatePrefs({
+            overallTheme: prefs.overallTheme === 'light' ? 'dark' : 'light',
+          })
+        }
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -62,6 +87,8 @@ export function App() {
         user={session.user}
         project={activeProject}
         fixedNodeUrl={fixedNodeUrl}
+        prefs={prefs}
+        onUpdatePrefs={handleUpdatePrefs}
         onBack={() => setActiveProject(null)}
       />
     );
@@ -73,6 +100,8 @@ export function App() {
       token={session.token}
       user={session.user}
       fixedNodeUrl={fixedNodeUrl}
+      prefs={prefs}
+      onUpdatePrefs={handleUpdatePrefs}
       onOpenProject={setActiveProject}
       onLogout={handleLogout}
     />

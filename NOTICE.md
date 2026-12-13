@@ -9,3 +9,7 @@ This project incorporates and adapts LaTeX/BibTeX language parsing, log parsing,
 - `packages/latex-core/src/log-parser/` (`latex-log-parser.ts`, `bib-log-parser.ts`)
 - `packages/latex-core/src/synctex/synctex-parser.ts` (adapted from `services/clsi/app/js/SynctexOutputParser.js`)
 - `packages/latex-core/src/language/` (adapted from Overleaf CodeMirror 6 LaTeX/BibTeX language definitions)
+- `packages/web/src/overleaf/stylesheets/` (Overleaf Community Edition SCSS design system, foundations, Bootstrap 5 overrides, IDE/dashboard/auth stylesheets)
+- `packages/web/src/overleaf/fonts/` (Overleaf bundled webfonts: Inter, Noto Sans, Noto Serif, DM Mono, Source Code Pro, Lato, OpenDyslexic Mono, Material Symbols Rounded)
+- `packages/web/src/overleaf/cm6-themes/` & `cm6-theme.ts` (Overleaf CodeMirror 6 editor themes and syntax class highlighter)
+- `packages/web/src/overleaf/img/` (Overleaf brand SVG icons)

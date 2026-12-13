@@ -1,126 +1,173 @@
 import React, { useMemo, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Terminal } from 'lucide-react';
-import { LatexLogParser, type LatexLogEntry } from '@texmesh/latex-core';
 import type { CompileResult } from '@texmesh/protocol';
+import { LatexLogParser } from '@texmesh/latex-core';
+import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 
 export interface LogsPanelProps {
   result: CompileResult | null;
   onJumpToLocation: (file: string | undefined, line: number) => void;
+  onClose: () => void;
 }
 
-export const LogsPanel: React.FC<LogsPanelProps> = ({ result, onJumpToLocation }) => {
-  const [tab, setTab] = useState<'parsed' | 'raw'>('parsed');
+export const LogsPanel: React.FC<LogsPanelProps> = ({ result, onJumpToLocation, onClose }) => {
+  const [tab, setTab] = useState<'all' | 'errors' | 'warnings' | 'raw'>('all');
 
   const parsed = useMemo(() => {
-    if (!result?.logText) {
-      return { errors: [] as LatexLogEntry[], warnings: [] as LatexLogEntry[], all: [] as LatexLogEntry[] };
-    }
-    try {
-      return new LatexLogParser(result.logText, { ignoreDuplicates: true }).parse();
-    } catch {
-      return { errors: [], warnings: [], all: [] };
-    }
+    if (!result?.logText) return { errors: [], warnings: [], typesetting: [], all: [] };
+    return new LatexLogParser(result.logText, { ignoreDuplicates: true }).parse();
   }, [result?.logText]);
 
-  if (!result) {
-    return (
-      <div className="px-3 py-2 text-xs text-slate-500 flex items-center gap-2">
-        <Terminal className="w-3.5 h-3.5" /> Listo para compilar.
-      </div>
-    );
-  }
+  const errors = parsed.errors;
+  const warnings = parsed.warnings;
+  const allEntries = [
+    ...errors.map((e) => ({ ...e, kind: 'error' as const })),
+    ...warnings.map((w) => ({ ...w, kind: 'warning' as const })),
+  ];
+
+  const visibleEntries =
+    tab === 'errors'
+      ? allEntries.filter((e) => e.kind === 'error')
+      : tab === 'warnings'
+        ? allEntries.filter((e) => e.kind === 'warning')
+        : allEntries;
 
   return (
-    <div className="flex flex-col h-full bg-slate-950 border-t border-slate-800">
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-800 text-xs bg-slate-900/70">
-        <div className="flex items-center gap-3">
-          <span
-            className={`inline-flex items-center gap-1 font-medium ${
-              result.status === 'success' ? 'text-emerald-400' : 'text-rose-400'
-            }`}
+    <div className="new-logs-pane">
+      {/* Overleaf Error Logs Tabs Header */}
+      <div
+        className="error-logs-tabs border-bottom justify-content-between align-items-center pe-2"
+        style={{ borderColor: 'var(--border-divider-themed)' }}
+      >
+        <div className="d-flex">
+          <button
+            type="button"
+            className="btn border-0 rounded-0 error-logs-tab-header"
+            aria-selected={tab === 'all'}
+            onClick={() => setTab('all')}
           >
-            {result.status === 'success' ? (
-              <CheckCircle2 className="w-3.5 h-3.5" />
-            ) : (
-              <AlertCircle className="w-3.5 h-3.5" />
-            )}
-            {result.status === 'success' ? 'Compilado' : 'Error'} ({result.durationMs} ms)
-          </span>
-          <span className="text-[11px] text-slate-400 font-mono">
-            {result.delegated ? `Delegado → ${result.executedOnNodeId}` : `Nodo ${result.executedOnNodeId}`}
-          </span>
-          <span className="inline-flex items-center gap-1 text-rose-400">
-            <AlertCircle className="w-3 h-3" /> {parsed.errors.length}
-          </span>
-          <span className="inline-flex items-center gap-1 text-amber-400">
-            <AlertTriangle className="w-3 h-3" /> {parsed.warnings.length}
-          </span>
+            <span>All</span>
+            <span className="error-logs-tab-count">{allEntries.length}</span>
+          </button>
+          <button
+            type="button"
+            className="btn border-0 rounded-0 error-logs-tab-header"
+            aria-selected={tab === 'errors'}
+            onClick={() => setTab('errors')}
+          >
+            <span>Errors</span>
+            <span className="error-logs-tab-count">{errors.length}</span>
+          </button>
+          <button
+            type="button"
+            className="btn border-0 rounded-0 error-logs-tab-header"
+            aria-selected={tab === 'warnings'}
+            onClick={() => setTab('warnings')}
+          >
+            <span>Warnings</span>
+            <span className="error-logs-tab-count">{warnings.length}</span>
+          </button>
+          <button
+            type="button"
+            className="btn border-0 rounded-0 error-logs-tab-header"
+            aria-selected={tab === 'raw'}
+            onClick={() => setTab('raw')}
+          >
+            <span>Raw logs</span>
+          </button>
         </div>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setTab('parsed')}
-            className={`px-2 py-0.5 rounded cursor-pointer ${
-              tab === 'parsed' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Resumen
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('raw')}
-            className={`px-2 py-0.5 rounded cursor-pointer ${
-              tab === 'raw' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Log crudo
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn btn-sm btn-link text-decoration-none d-inline-flex align-items-center gap-1"
+          onClick={onClose}
+        >
+          <MaterialIcon type="close" style={{ fontSize: '18px' }} />
+        </button>
       </div>
 
-      <div className="flex-1 overflow-auto p-2.5 text-xs space-y-1.5">
-        {tab === 'raw' ? (
-          <pre className="font-mono text-[11px] text-slate-300 whitespace-pre-wrap leading-relaxed">
-            {result.logText}
-          </pre>
-        ) : parsed.errors.length === 0 && parsed.warnings.length === 0 ? (
-          <p className="text-slate-500 px-1 py-2">
-            {result.status === 'success'
-              ? 'Sin errores ni advertencias.'
-              : result.logText.slice(0, 600)}
-          </p>
-        ) : (
-          [...parsed.errors, ...parsed.warnings].map((entry, idx) => {
-            const lineNum = typeof entry.line === 'number' ? entry.line : parseInt(String(entry.line ?? ''), 10);
-            const hasLine = Number.isFinite(lineNum) && lineNum > 0;
-            return (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => hasLine && onJumpToLocation(entry.file, lineNum)}
-                className={`w-full text-left p-2 rounded-lg border transition-colors ${
-                  entry.level === 'error'
-                    ? 'bg-rose-950/40 border-rose-800/60 hover:bg-rose-950/70 text-rose-200'
-                    : 'bg-amber-950/30 border-amber-800/50 hover:bg-amber-950/60 text-amber-200'
-                } ${hasLine ? 'cursor-pointer' : 'cursor-default'}`}
-              >
-                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
-                  <span className="font-semibold truncate">{entry.message}</span>
-                  <span className="text-slate-400 shrink-0">
-                    {entry.file ? entry.file.replace(/^\.\//, '') : 'main.tex'}
-                    {hasLine ? `:${lineNum}` : ''}
-                  </span>
+      {/* Body */}
+      <div className="error-logs">
+        <div className="logs-pane-content">
+          {!result ? (
+            <div className="log-entry text-center py-4 text-muted small">
+              Compile the project to inspect LaTeX errors, warnings, and raw logs.
+            </div>
+          ) : tab === 'raw' ? (
+            <div className="log-entry">
+              <div className="d-flex justify-content-between align-items-center mb-2 small text-muted">
+                <span>
+                  Status: <strong>{result.status}</strong> · Node: <code>{result.executedOnNodeId}</code> ·{' '}
+                  {result.durationMs} ms
+                </span>
+              </div>
+              <pre className="log-entry-content-raw" style={{ maxHeight: '70vh', overflow: 'auto' }}>
+                {result.logText || '(Empty log)'}
+              </pre>
+            </div>
+          ) : visibleEntries.length === 0 ? (
+            <div className="log-entry">
+              <div className="d-flex align-items-center gap-2">
+                <MaterialIcon
+                  type="check_circle"
+                  style={{ color: 'var(--content-positive-themed)', fontSize: '20px' }}
+                />
+                <div>
+                  <p className="log-entry-header-text log-entry-header-text-success">
+                    No {tab === 'errors' ? 'errors' : tab === 'warnings' ? 'warnings' : 'issues'}!
+                  </p>
+                  <div className="small text-muted">
+                    Compiled cleanly on {result.executedOnNodeId} in {result.durationMs} ms.
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            visibleEntries.map((entry, idx) => (
+              <div key={idx} className="log-entry">
+                <div className="log-entry-header-card">
+                  <button
+                    type="button"
+                    className="log-entry-header-button"
+                    onClick={() => {
+                      if (entry.line) onJumpToLocation(entry.file, Number(entry.line));
+                    }}
+                  >
+                    <MaterialIcon
+                      type={entry.kind === 'error' ? 'error' : 'warning'}
+                      style={{
+                        color:
+                          entry.kind === 'error'
+                            ? 'var(--content-danger-themed)'
+                            : 'var(--content-warning-themed)',
+                        fontSize: '20px',
+                      }}
+                    />
+                    <div className="log-entry-header-content">
+                      <p
+                        className={`log-entry-header-text ${
+                          entry.kind === 'error'
+                            ? 'log-entry-header-text-error'
+                            : 'log-entry-header-text-warning'
+                        }`}
+                      >
+                        {entry.message}
+                      </p>
+                      <span className="log-entry-location">
+                        {entry.file ?? result.mainFile}
+                        {entry.line ? `, line ${entry.line}` : ''}
+                      </span>
+                    </div>
+                  </button>
                 </div>
                 {entry.content && (
-                  <pre className="mt-1 text-[10px] text-slate-400 whitespace-pre-wrap line-clamp-2">
-                    {entry.content.trim()}
-                  </pre>
+                  <div className="log-entry-content-raw-container">
+                    <pre className="log-entry-content-raw">{entry.content}</pre>
+                  </div>
                 )}
-              </button>
-            );
-          })
-        )}
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );
