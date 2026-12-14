@@ -47,6 +47,8 @@ export const ReplicaSubType = {
   MANIFEST_SYNC: 0x03,
   DOC_SYNC: 0x04,
   BLOB_INVENTORY: 0x05,
+  SNAPSHOT_META: 0x06,
+  COMPILE_META: 0x07,
 } as const;
 
 export const ControlSubType = {

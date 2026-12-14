@@ -71,6 +71,10 @@ export const OVERLEAF_EDITOR_THEMES: Array<{
   { id: 'cobalt', label: 'Cobalt', dark: true, def: cobaltJson as unknown as Cm6ThemeDef },
 ];
 
+/**
+ * Complete Overleaf 16-theme token mapping (including LaTeX commands `tok-tagName`,
+ * BibTeX fields `tok-attributeName`, functions `tok-function`, names `tok-name`, and list bullets `tok-list`).
+ */
 export const classHighlighter = tagHighlighter([
   { tag: tags.link, class: 'tok-link' },
   { tag: tags.heading, class: 'tok-heading' },
@@ -91,18 +95,23 @@ export const classHighlighter = tagHighlighter([
   { tag: tags.local(tags.variableName), class: 'tok-variableName tok-local' },
   { tag: tags.definition(tags.variableName), class: 'tok-variableName tok-definition' },
   { tag: tags.special(tags.variableName), class: 'tok-variableName2' },
+  { tag: tags.function(tags.variableName), class: 'tok-function tok-variableName' },
   { tag: tags.definition(tags.propertyName), class: 'tok-propertyName tok-definition' },
   { tag: tags.typeName, class: 'tok-typeName' },
   { tag: tags.namespace, class: 'tok-namespace' },
   { tag: tags.className, class: 'tok-className' },
   { tag: tags.macroName, class: 'tok-macroName' },
   { tag: tags.propertyName, class: 'tok-propertyName' },
+  { tag: tags.tagName, class: 'tok-tagName' },
+  { tag: tags.attributeName, class: 'tok-attributeName' },
+  { tag: tags.attributeValue, class: 'tok-attributeValue' },
+  { tag: tags.name, class: 'tok-name' },
+  { tag: tags.list, class: 'tok-list' },
   { tag: tags.operator, class: 'tok-operator' },
   { tag: tags.comment, class: 'tok-comment' },
   { tag: tags.meta, class: 'tok-meta' },
   { tag: tags.invalid, class: 'tok-invalid' },
   { tag: tags.punctuation, class: 'tok-punctuation' },
-  { tag: tags.attributeValue, class: 'tok-attributeValue' },
 ]);
 
 const baseTheme = EditorView.baseTheme({
@@ -112,6 +121,7 @@ const baseTheme = EditorView.baseTheme({
     fontSize: 'var(--font-size)',
     fontFamily: 'var(--source-font-family)',
     lineHeight: 'var(--line-height)',
+    paddingTop: '14px',
   },
   '.cm-cursor-primary': {
     fontSize: 'var(--font-size)',
@@ -136,6 +146,101 @@ const baseTheme = EditorView.baseTheme({
   },
   '.cm-panel': {
     fontSize: 'var(--font-size)',
+  },
+  // Yjs collaborator cursor flag styling (UI sans-serif font, crisp contrast, line-1 safe)
+  '.cm-ySelectionInfo': {
+    fontFamily: "Inter, 'Noto Sans', system-ui, -apple-system, sans-serif",
+    fontSize: '11px',
+    fontWeight: '600',
+    lineHeight: '1.2',
+    padding: '2px 6px',
+    borderRadius: '3px 3px 3px 0',
+    color: '#ffffff',
+    opacity: '1 !important',
+    transitionDelay: '0s',
+    zIndex: '35',
+    whiteSpace: 'nowrap',
+    boxShadow: '0 1px 4px rgba(0, 0, 0, 0.25)',
+    pointerEvents: 'none',
+  },
+  '.cm-ySelectionCaretDot': {
+    display: 'none',
+  },
+  // Inline review comment highlight (Overleaf yellow tint)
+  '.cm-review-comment-range': {
+    backgroundColor: 'rgba(245, 158, 11, 0.24)',
+    borderBottom: '2px solid rgba(217, 119, 6, 0.75)',
+    borderRadius: '2px',
+    cursor: 'pointer',
+  },
+  '.cm-review-comment-range-active': {
+    backgroundColor: 'rgba(245, 158, 11, 0.44)',
+    borderBottom: '2px solid #d97706',
+  },
+  // Visual Editor WYSIWYG widgets & formatting
+  '.cm-visual-heading-1': {
+    fontSize: '1.48em',
+    fontWeight: '700',
+    fontFamily: "Inter, 'Noto Sans', sans-serif",
+    lineHeight: '1.4',
+  },
+  '.cm-visual-heading-2': {
+    fontSize: '1.26em',
+    fontWeight: '700',
+    fontFamily: "Inter, 'Noto Sans', sans-serif",
+    lineHeight: '1.4',
+  },
+  '.cm-visual-heading-3': {
+    fontSize: '1.12em',
+    fontWeight: '600',
+    fontFamily: "Inter, 'Noto Sans', sans-serif",
+  },
+  '.cm-visual-bold': {
+    fontWeight: '700',
+  },
+  '.cm-visual-italic': {
+    fontStyle: 'italic',
+  },
+  '.cm-visual-math-widget': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    padding: '1px 6px',
+    margin: '0 1px',
+    borderRadius: '4px',
+    backgroundColor: 'rgba(19, 138, 7, 0.10)',
+    border: '1px solid rgba(19, 138, 7, 0.28)',
+    cursor: 'pointer',
+    verticalAlign: 'middle',
+  },
+  '.cm-visual-math-display': {
+    display: 'flex',
+    justifyContent: 'center',
+    padding: '8px 12px',
+    margin: '4px 0',
+    borderRadius: '6px',
+    backgroundColor: 'rgba(19, 138, 7, 0.08)',
+    border: '1px dashed rgba(19, 138, 7, 0.30)',
+    cursor: 'pointer',
+  },
+  '.cm-visual-chip': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '3px',
+    padding: '0 6px',
+    margin: '0 1px',
+    borderRadius: '10px',
+    fontSize: '0.88em',
+    fontFamily: "Inter, 'Noto Sans', sans-serif",
+    backgroundColor: 'rgba(59, 130, 246, 0.14)',
+    color: 'inherit',
+    border: '1px solid rgba(59, 130, 246, 0.35)',
+    cursor: 'pointer',
+  },
+  '.cm-visual-bullet': {
+    display: 'inline-block',
+    fontWeight: '700',
+    color: 'var(--green-60, #138a07)',
+    paddingRight: '6px',
   },
 });
 

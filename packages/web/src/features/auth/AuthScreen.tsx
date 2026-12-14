@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
 import type { UserProfile } from '@texmesh/protocol';
-import { EdgeApi } from '../../net/api.js';
+import { EdgeApi } from '../../texmesh/api/index.js';
 import { MaterialIcon } from '../../overleaf/MaterialIcon.js';
 import type { OverallTheme } from '../../overleaf/cm6-theme.js';
 import texmeshLogoLight from '../../overleaf/img/texmesh-brand/texmesh-logo-light.svg';
 import texmeshLogoDark from '../../overleaf/img/texmesh-brand/texmesh-logo-dark.svg';
-import { AboutLegalModal } from '../panels/IdeModals.js';
-import { NotificationBanner } from '../../overleaf/Notifications.js';
+import { AboutLegalModal } from '../hotkeys-modal/AboutLegalModal.js';
+import { NotificationBanner } from '../notifications/Notifications.js';
+import { LanguageSelector, useI18n } from '../../texmesh/i18n/I18nContext.js';
 
 export interface AuthScreenProps {
   initialEdgeUrl: string;
   localNodeBanner: string | null;
+  pendingJoinCode?: string | null;
   overallTheme: OverallTheme;
   onToggleTheme: () => void;
   onAuthenticated: (edgeUrl: string, token: string, user: UserProfile) => void;
@@ -19,10 +21,12 @@ export interface AuthScreenProps {
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   initialEdgeUrl,
   localNodeBanner,
+  pendingJoinCode,
   overallTheme,
   onToggleTheme,
   onAuthenticated,
 }) => {
+  const { t } = useI18n();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [edgeUrl, setEdgeUrl] = useState(initialEdgeUrl);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -67,7 +71,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         color: 'var(--content-primary-themed)',
       }}
     >
-      {/* Clean Overleaf Top Bar */}
+      {/* Clean Overleaf Top Bar with Bilingual Language Selector + Theme Switch */}
       <header
         className="d-flex align-items-center justify-content-between px-4 border-bottom"
         style={{
@@ -81,14 +85,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           alt="TeXMesh"
           style={{ height: '34px' }}
         />
-        <button
-          type="button"
-          className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-          onClick={onToggleTheme}
-        >
-          <MaterialIcon type={overallTheme === 'light' ? 'dark_mode' : 'light_mode'} style={{ fontSize: '16px' }} />
-          <span>{overallTheme === 'light' ? 'Dark' : 'Light'}</span>
-        </button>
+        <div className="d-flex align-items-center gap-2">
+          <LanguageSelector variant="subtle" />
+          <button
+            type="button"
+            className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+            onClick={onToggleTheme}
+          >
+            <MaterialIcon
+              type={overallTheme === 'light' ? 'dark_mode' : 'light_mode'}
+              style={{ fontSize: '16px' }}
+            />
+            <span>
+              {overallTheme === 'light' ? t('settings.themeDark') : t('settings.themeLight')}
+            </span>
+          </button>
+        </div>
       </header>
 
       {/* Centered Overleaf Login / Register Card */}
@@ -104,12 +116,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             <div className="card-body p-4">
               <div className="login-register-header text-center mb-4">
                 <h1 className="h3 mb-1">
-                  {mode === 'login' ? 'Log in to TeXMesh' : 'Register for TeXMesh'}
+                  {mode === 'login' ? t('auth.signInTitle') : t('auth.registerTitle')}
                 </h1>
-                <p className="small text-muted mb-0">
-                  Local-First Collaborative LaTeX
-                </p>
+                <p className="small text-muted mb-0">{t('auth.subtitle')}</p>
               </div>
+
+              {pendingJoinCode && (
+                <NotificationBanner
+                  variant="info"
+                  message={`Invite link detected (${pendingJoinCode}). Sign in or register to join the project automatically.`}
+                  className="mb-3"
+                />
+              )}
 
               {localNodeBanner && (
                 <NotificationBanner
@@ -131,7 +149,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               <form onSubmit={handleSubmit} className="d-flex flex-column gap-3">
                 <div>
                   <label htmlFor="auth-email" className="form-label small fw-semibold mb-1">
-                    Email
+                    {t('auth.email')}
                   </label>
                   <input
                     id="auth-email"
@@ -147,14 +165,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 {mode === 'register' && (
                   <div>
                     <label htmlFor="auth-alias" className="form-label small fw-semibold mb-1">
-                      Display name
+                      {t('auth.displayName')}
                     </label>
                     <input
                       id="auth-alias"
                       type="text"
                       required
                       className="form-control"
-                      placeholder="Your name"
+                      placeholder="Ada Lovelace"
                       value={alias}
                       onChange={(e) => setAlias(e.target.value)}
                     />
@@ -163,7 +181,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <div>
                   <label htmlFor="auth-password" className="form-label small fw-semibold mb-1">
-                    Password
+                    {t('auth.password')}
                   </label>
                   <input
                     id="auth-password"
@@ -171,7 +189,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     required
                     minLength={8}
                     className="form-control"
-                    placeholder="Minimum 8 characters"
+                    placeholder={t('auth.passwordHint')}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                   />
@@ -180,13 +198,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 {mode === 'register' && (
                   <div>
                     <label htmlFor="auth-invite" className="form-label small fw-semibold mb-1">
-                      Invite code <span className="text-muted fw-normal">(first user becomes admin)</span>
+                      {t('auth.inviteCode')}{' '}
+                      <span className="text-muted fw-normal">{t('auth.inviteOptionalHint')}</span>
                     </label>
                     <input
                       id="auth-invite"
                       type="text"
                       className="form-control font-monospace"
-                      placeholder="Optional for first user"
+                      placeholder={t('auth.invitePlaceholder')}
                       value={inviteCode}
                       onChange={(e) => setInviteCode(e.target.value)}
                     />
@@ -195,17 +214,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button type="submit" disabled={busy} className="btn btn-primary w-100 mt-1">
                   {busy
-                    ? 'Please wait…'
+                    ? mode === 'login'
+                      ? t('auth.loggingIn')
+                      : t('auth.registering')
                     : mode === 'login'
-                      ? 'Log in with your email'
-                      : 'Register'}
+                      ? t('auth.loginBtn')
+                      : t('auth.registerBtn')}
                 </button>
               </form>
 
-              <div className="text-center mt-3 pt-3 border-top" style={{ borderColor: 'var(--border-divider-themed)' }}>
+              <div
+                className="text-center mt-3 pt-3 border-top"
+                style={{ borderColor: 'var(--border-divider-themed)' }}
+              >
                 {mode === 'login' ? (
                   <p className="small mb-2">
-                    Don&apos;t have an account?{' '}
+                    {t('auth.noAccount')}{' '}
                     <button
                       type="button"
                       className="btn btn-link btn-sm p-0 align-baseline"
@@ -214,12 +238,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         setError(null);
                       }}
                     >
-                      Register
+                      {t('auth.registerLink')}
                     </button>
                   </p>
                 ) : (
                   <p className="small mb-2">
-                    Already have an account?{' '}
+                    {t('auth.hasAccount')}{' '}
                     <button
                       type="button"
                       className="btn btn-link btn-sm p-0 align-baseline"
@@ -228,7 +252,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         setError(null);
                       }}
                     >
-                      Log in
+                      {t('auth.loginLink')}
                     </button>
                   </p>
                 )}
@@ -239,13 +263,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   style={{ fontSize: '12px' }}
                   onClick={() => setShowAdvanced((v) => !v)}
                 >
-                  {showAdvanced ? 'Hide server settings' : 'Server settings'}
+                  {showAdvanced ? t('auth.edgeSettingsHide') : t('auth.edgeSettingsShow')}
                 </button>
 
                 {showAdvanced && (
                   <div className="mt-2 text-start">
                     <label htmlFor="auth-edge" className="form-label small mb-1">
-                      Control Plane URL
+                      {t('auth.edgeUrlLabel')}
                     </label>
                     <input
                       id="auth-edge"
@@ -271,15 +295,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           fontSize: '12px',
         }}
       >
-        TeXMesh — Independent fork derived from Overleaf CE (GNU AGPLv3) · Not affiliated with
-        Overleaf / Digital Science ·{' '}
+        TeXMesh — Independent fork derived from Overleaf CE (GNU AGPLv3) ·{' '}
         <a
           href="https://github.com/F4nk1/texmesh"
           target="_blank"
           rel="noopener noreferrer"
           className="text-decoration-none"
         >
-          Source Code
+          GitHub
         </a>{' '}
         ·{' '}
         <button
@@ -288,7 +311,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           style={{ fontSize: '12px' }}
           onClick={() => setShowLegal(true)}
         >
-          License &amp; Legal Notice
+          {t('dash.aboutLicense')}
         </button>
       </footer>
 

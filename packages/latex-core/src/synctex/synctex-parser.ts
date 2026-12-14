@@ -15,11 +15,16 @@ function splitLine(line: string): [string, string] {
 }
 
 function normalizeRelative(value: string, baseDir?: string): string {
-  const normalized = value.replace(/\\/g, '/').replace(/\/\.\/+/g, '/');
-  if (!baseDir) return normalized.replace(/^\.\//, '');
-  const cleanBase = baseDir.replace(/\\/g, '/').replace(/\/+$/, '');
-  if (normalized.startsWith(cleanBase + '/')) {
-    return normalized.slice(cleanBase.length + 1).replace(/^\.\//, '');
+  let normalized = value
+    .replace(/\\/g, '/')
+    .replace(/\/\.\/+/g, '/')
+    .replace(/^\/work\/\.\//, '')
+    .replace(/^\/work\//, '');
+  if (baseDir) {
+    const cleanBase = baseDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (normalized.startsWith(cleanBase + '/')) {
+      normalized = normalized.slice(cleanBase.length + 1);
+    }
   }
   return normalized.replace(/^\.\//, '');
 }

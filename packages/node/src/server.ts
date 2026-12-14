@@ -5,33 +5,42 @@ import type { AddressInfo } from 'node:net';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { serve } from '@hono/node-server';
-import { WebSocketServer, type WebSocket } from 'ws';
-import {
-  ReplicaSubType,
-  SyncSubType,
-  WireChannel,
-  canEditRole,
-  decodeJsonPayload,
-  decodeWireFrame,
-  encodeJsonPayload,
-  encodeWireFrame,
-  randomHex,
-  type AuthJwtClaims,
-  type CompileRequest,
-  type LatexCompiler,
-  type PeerRole,
-  type ProjectManifestEntry,
-} from '@texmesh/protocol';
+import { WebSocketServer } from 'ws';
+import { localizeApiError, randomHex, resolveAcceptLocale } from '@texmesh/protocol';
+import { CasBlobStore } from './blobs/cas.js';
+import { CompileBroker } from './compile/broker.js';
+import { LatexCompileRunner, UnsafePathError } from './compile/runner.js';
 import { detectLocalTexlive, loadNodeConfigFromEnv, type NodeConfig } from './config.js';
 import { NodeStore } from './db/store.js';
-import { CasBlobStore } from './blobs/cas.js';
-import { MANIFEST_DOC_ID, YjsHub } from './sync/yjs-hub.js';
-import { ReplicaClient } from './sync/replica-client.js';
-import { LatexCompileRunner, UnsafePathError } from './compile/runner.js';
-import { CompileBroker } from './compile/broker.js';
-import { CompileWorkerClient } from './compile/worker-client.js';
-import { exportProjectToZip, importProjectFromZip } from './compile/zip.js';
-import { ClusterRoleManager } from './cluster/role-manager.js';
+import { gcOrphanBlobs, type BlobGcResult } from './features/blobs/gc.js';
+import { MAX_BLOB_BYTES, registerBlobRoutes } from './features/blobs/routes.js';
+import { registerCompileRoutes } from './features/compile/routes.js';
+import { registerDocumentRoutes } from './features/documents/routes.js';
+import { registerHistoryRoutes } from './features/history/routes.js';
+import { registerZipRoutes } from './features/zip/routes.js';
+import { formatErr, logger } from './logger.js';
+import { registerOfflineSyncRoutes } from './mesh/offline-sync.js';
+import { ReplicaClient } from './mesh/replica-client.js';
+import { ReplicaHub } from './mesh/replica-hub.js';
+import { ClusterRoleManager } from './mesh/role-manager.js';
+import { CompileWorkerClient } from './mesh/worker-client.js';
+import { attachServerWsKeepalive } from './mesh/ws-keepalive.js';
+import { createNodeAuthHelpers, NodeHttpError, type NodeAuthHelpers } from './middleware/auth.js';
+import { YjsHub } from './sync/yjs-hub.js';
+
+export { MAX_BLOB_BYTES };
+
+function buildCorsOrigin(allowedOrigins?: string[]) {
+  if (!allowedOrigins || allowedOrigins.length === 0) return '*';
+  const allowSet = new Set(allowedOrigins.map((o) => o.replace(/\/+$/, '')));
+  return (origin: string) => {
+    if (!origin) return '*';
+    const clean = origin.replace(/\/+$/, '');
+    if (allowSet.has(clean)) return origin;
+    if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)) return origin;
+    return '';
+  };
+}
 
 export class TexMeshNodeServer {
   public readonly config: NodeConfig;
@@ -45,8 +54,12 @@ export class TexMeshNodeServer {
   public readonly roleManager: ClusterRoleManager;
 
   private readonly hasTexlive: boolean;
+  private readonly auth: NodeAuthHelpers;
+  private readonly replicaHub: ReplicaHub;
   private httpServer: Server | null = null;
   private wss: WebSocketServer | null = null;
+  private stopWsKeepalive: (() => void) | null = null;
+  private gcTimer: ReturnType<typeof setInterval> | null = null;
   private boundPort = 0;
 
   constructor(overrides: Partial<NodeConfig> = {}) {
@@ -105,6 +118,20 @@ export class TexMeshNodeServer {
       replicaClient: this.replicaClient,
       workerClient: this.workerClient,
     });
+
+    this.auth = createNodeAuthHelpers({
+      config: this.config,
+      store: this.store,
+      hub: this.hub,
+      broker: this.broker,
+      roleManager: this.roleManager,
+    });
+
+    this.replicaHub = new ReplicaHub({
+      config: this.config,
+      store: this.store,
+      hub: this.hub,
+    });
   }
 
   public getPublicUrl(): string {
@@ -117,6 +144,15 @@ export class TexMeshNodeServer {
   public getLocalUrl(): string {
     const h = this.config.host === '0.0.0.0' ? '127.0.0.1' : this.config.host;
     return `http://${h}:${this.boundPort}`;
+  }
+
+  public runBlobGc(minAgeMs?: number): BlobGcResult {
+    return gcOrphanBlobs({
+      cas: this.cas,
+      store: this.store,
+      hub: this.hub,
+      minAgeMs: minAgeMs ?? this.config.blobGcMinAgeMs,
+    });
   }
 
   public async start(): Promise<{ port: number; url: string }> {
@@ -140,18 +176,40 @@ export class TexMeshNodeServer {
     });
 
     this.wss = new WebSocketServer({ noServer: true });
+    this.stopWsKeepalive = attachServerWsKeepalive(this.wss);
     this.httpServer.on('upgrade', (req, socket, head) => {
       void this.handleWsUpgrade(req, socket, head);
     });
+
+    const gcInterval = this.config.blobGcIntervalMs ?? 0;
+    if (gcInterval > 0) {
+      this.gcTimer = setInterval(() => {
+        try {
+          this.runBlobGc();
+        } catch (err) {
+          logger.warn('gc', `Error en GC periódico de blobs: ${formatErr(err)}`);
+        }
+      }, gcInterval);
+      this.gcTimer.unref();
+    }
 
     await this.roleManager.start();
     return { port: this.boundPort, url: this.getLocalUrl() };
   }
 
   public async stop(options: { gracefulStepDown?: boolean } = {}): Promise<void> {
+    if (this.gcTimer) {
+      clearInterval(this.gcTimer);
+      this.gcTimer = null;
+    }
+    if (this.stopWsKeepalive) {
+      this.stopWsKeepalive();
+      this.stopWsKeepalive = null;
+    }
     await this.roleManager.stop(options.gracefulStepDown ?? true);
     this.broker.close();
     this.hub.close();
+    this.replicaHub.clear();
     if (this.wss) {
       await new Promise<void>((resolve) => this.wss!.close(() => resolve()));
       this.wss = null;
@@ -163,59 +221,44 @@ export class TexMeshNodeServer {
     this.store.close();
   }
 
-  private async authenticateRequest(authHeader: string | undefined, jobToken?: string): Promise<{
-    claims: AuthJwtClaims | null;
-    isJobToken: boolean;
-  }> {
-    if (jobToken && this.broker.validateJobToken(jobToken)) {
-      return { claims: null, isJobToken: true };
-    }
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const claims = await this.roleManager.verifyJwt(authHeader.slice(7).trim());
-      if (claims) return { claims, isJobToken: false };
-    }
-    return { claims: null, isJobToken: false };
-  }
-
-  private resolveProjectRole(claims: AuthJwtClaims | null, projectId: string): PeerRole | null {
-    if (!claims) return null;
-    if (claims.projects && claims.projects[projectId]) {
-      return claims.projects[projectId]!;
-    }
-    if (claims.isAdmin || claims.canBeHost) {
-      return 'OWNER';
-    }
-    return 'EDITOR';
-  }
-
   private buildHttpApp(): Hono {
     const app = new Hono();
 
     app.use(
       '*',
       cors({
-        origin: '*',
+        origin: buildCorsOrigin(this.config.allowedOrigins),
         allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowHeaders: ['Authorization', 'Content-Type', 'X-TexMesh-Job-Token'],
+        allowHeaders: ['Authorization', 'Content-Type', 'Accept-Language', 'X-TexMesh-Job-Token'],
         maxAge: 86400,
       })
     );
 
-    // Permitir Private Network Access si el dominio HTTPS consulta a localhost
     app.use('*', async (c, next) => {
       await next();
       c.header('Access-Control-Allow-Private-Network', 'true');
     });
 
     app.onError((err, c) => {
-      if (err instanceof UnsafePathError) {
-        return c.json({ error: err.message }, 400);
+      const locale = resolveAcceptLocale(c.req.header('accept-language'));
+      if (err instanceof NodeHttpError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400);
       }
-      return c.json({ error: err instanceof Error ? err.message : 'Error interno' }, 500);
+      if (err instanceof UnsafePathError) {
+        return c.json({ error: err.message, code: 'FORBIDDEN_PROJECT' }, 400);
+      }
+      logger.error('http', `Error no controlado en ${c.req.method} ${c.req.path}: ${formatErr(err)}`);
+      return c.json(
+        {
+          error: err instanceof Error ? err.message : localizeApiError('INTERNAL_ERROR', locale),
+          code: 'INTERNAL_ERROR',
+        },
+        500
+      );
     });
 
-    app.get('/health', (c) => {
-      return c.json({
+    app.get('/health', (c) =>
+      c.json({
         ok: true,
         service: 'texmesh-node',
         nodeId: this.config.nodeId,
@@ -225,11 +268,13 @@ export class TexMeshNodeServer {
         connectedWorkers: this.broker.getConnectedWorkerIds(),
         leader: this.roleManager.getLeaderInfo(),
         edgeUrl: this.config.edgeUrl,
-      });
-    });
+        lastHeartbeatAt: this.roleManager.getLastHeartbeatAt(),
+        lastHeartbeatError: this.roleManager.getLastHeartbeatError(),
+      })
+    );
 
-    app.get('/api/node/status', (c) => {
-      return c.json({
+    app.get('/api/node/status', (c) =>
+      c.json({
         nodeId: this.config.nodeId,
         role: this.roleManager.getRole(),
         publicUrl: this.getPublicUrl(),
@@ -240,354 +285,80 @@ export class TexMeshNodeServer {
         connectedWorkers: this.broker.getConnectedWorkerIds(),
         replicaConnected: this.replicaClient.isConnected(),
         leader: this.roleManager.getLeaderInfo(),
+        lastHeartbeatAt: this.roleManager.getLastHeartbeatAt(),
+        lastHeartbeatError: this.roleManager.getLastHeartbeatError(),
         localProjects: this.store.listLocalProjects(),
-      });
+      })
+    );
+
+    // ─── CAPA QUIRÚRGICA MESH (MODO OFFLINE / RECONCILIACIÓN) ────────────────
+    registerOfflineSyncRoutes(app, {
+      config: this.config,
+      store: this.store,
+      hub: this.hub,
+      auth: this.auth,
+      announceProjectToReplicas: (pid) => this.replicaHub.announceProjectToReplicas(pid),
     });
 
-    // ─── BLOBS CAS (BINARIO HTTP CON ETAG INMUTABLE) ─────────────────────────
-
-    app.post('/api/blobs/missing', async (c) => {
-      const auth = await this.authenticateRequest(
-        c.req.header('authorization'),
-        c.req.header('x-texmesh-job-token')
-      );
-      if (!auth.claims && !auth.isJobToken) return c.json({ error: 'No autorizado' }, 401);
-      const body = await c.req.json<{ hashes?: string[] }>();
-      const missing = this.cas.findMissing(Array.isArray(body.hashes) ? body.hashes : []);
-      return c.json({ missing });
+    // ─── FEATURES DE DOMINIO OVERLEAF ────────────────────────────────────────
+    registerBlobRoutes(app, {
+      cas: this.cas,
+      store: this.store,
+      auth: this.auth,
     });
 
-    app.post('/api/blobs', async (c) => {
-      const auth = await this.authenticateRequest(
-        c.req.header('authorization'),
-        c.req.header('x-texmesh-job-token')
-      );
-      if (!auth.claims && !auth.isJobToken) return c.json({ error: 'No autorizado' }, 401);
-      const bytes = new Uint8Array(await c.req.arrayBuffer());
-      const hash = await this.cas.put(bytes);
-      return c.json({ hash, size: bytes.byteLength }, 201);
+    registerDocumentRoutes(app, {
+      store: this.store,
+      hub: this.hub,
+      runner: this.runner,
+      roleManager: this.roleManager,
+      auth: this.auth,
+      announceProjectToReplicas: (pid) => this.replicaHub.announceProjectToReplicas(pid),
     });
 
-    app.put('/api/blobs/:hash', async (c) => {
-      const auth = await this.authenticateRequest(
-        c.req.header('authorization'),
-        c.req.header('x-texmesh-job-token')
-      );
-      if (!auth.claims && !auth.isJobToken) return c.json({ error: 'No autorizado' }, 401);
-      const hash = c.req.param('hash');
-      const bytes = new Uint8Array(await c.req.arrayBuffer());
-      await this.cas.putVerified(hash, bytes);
-      return c.json({ hash, size: bytes.byteLength });
+    registerHistoryRoutes(app, {
+      store: this.store,
+      cas: this.cas,
+      hub: this.hub,
+      auth: this.auth,
+      broadcastSnapshotToReplicas: (pid, snap) =>
+        this.replicaHub.broadcastSnapshotToReplicas(pid, snap),
     });
 
-    app.get('/api/blobs/:hash', async (c) => {
-      const hash = c.req.param('hash');
-      const tokenQuery = c.req.query('token');
-      const authHeader = c.req.header('authorization') ?? (tokenQuery ? `Bearer ${tokenQuery}` : undefined);
-      const auth = await this.authenticateRequest(authHeader, c.req.header('x-texmesh-job-token'));
-      if (!auth.claims && !auth.isJobToken) return c.json({ error: 'No autorizado' }, 401);
-
-      const bytes = this.cas.get(hash);
-      if (!bytes) return c.json({ error: 'Blob no encontrado' }, 404);
-      return new Response(Buffer.from(bytes), {
-        status: 200,
-        headers: {
-          'Content-Type': c.req.query('mime') ?? 'application/octet-stream',
-          ETag: `"${hash}"`,
-          'Cache-Control': 'public, max-age=31536000, immutable',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+    registerZipRoutes(app, {
+      store: this.store,
+      cas: this.cas,
+      hub: this.hub,
+      auth: this.auth,
+      announceProjectToReplicas: (pid) => this.replicaHub.announceProjectToReplicas(pid),
     });
 
-    // ─── PROYECTOS: SEED, ARCHIVOS, SNAPSHOTS Y ZIP ──────────────────────────
-
-    app.post('/api/projects/:id/seed', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const role = this.resolveProjectRole(auth.claims, projectId);
-      if (!canEditRole(role ?? undefined)) return c.json({ error: 'Solo lectura' }, 403);
-      const body = await c.req.json<{ name?: string; mainFile?: string; compiler?: LatexCompiler }>().catch(() => ({} as { name?: string; mainFile?: string; compiler?: LatexCompiler }));
-      this.store.upsertLocalProject({
-        id: projectId,
-        name: body.name ?? projectId,
-        mainFile: body.mainFile ?? 'main.tex',
-        compiler: body.compiler ?? 'pdflatex',
-        updatedAt: Date.now(),
-      });
-      this.hub.seedProjectIfEmpty(projectId, body.name);
-      return c.json({ entries: this.hub.listManifestEntries(projectId) });
-    });
-
-    app.get('/api/projects/:id/files', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const exported = this.hub.exportProjectFiles(projectId);
-      return c.json(exported);
-    });
-
-    app.get('/api/projects/:id/snapshots', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      return c.json({ snapshots: this.store.listSnapshots(projectId) });
-    });
-
-    app.get('/api/projects/:id/snapshots/:snapId', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const snap = this.store.getSnapshot(c.req.param('id'), c.req.param('snapId'));
-      if (!snap) return c.json({ error: 'Snapshot no encontrado' }, 404);
-      return c.json({ snapshot: snap });
-    });
-
-    app.post('/api/projects/:id/snapshots', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const role = this.resolveProjectRole(auth.claims, projectId);
-      if (!canEditRole(role ?? undefined)) return c.json({ error: 'Solo lectura' }, 403);
-      const body = await c.req.json<{ label?: string }>().catch(() => ({} as { label?: string }));
-      const snap = this.hub.createSnapshot(projectId, body.label ?? '', auth.claims.email);
-      return c.json({ snapshot: snap }, 201);
-    });
-
-    app.post('/api/projects/:id/snapshots/:snapId/restore', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const role = this.resolveProjectRole(auth.claims, projectId);
-      if (!canEditRole(role ?? undefined)) return c.json({ error: 'Solo lectura' }, 403);
-      const snap = this.hub.restoreSnapshot(projectId, c.req.param('snapId'));
-      return c.json({ restored: true, snapshot: snap });
-    });
-
-    app.get('/api/projects/:id/export.zip', async (c) => {
-      const tokenQuery = c.req.query('token');
-      const authHeader = c.req.header('authorization') ?? (tokenQuery ? `Bearer ${tokenQuery}` : undefined);
-      const auth = await this.authenticateRequest(authHeader);
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const { docs, blobs } = this.hub.exportProjectFiles(projectId);
-      const zipBytes = exportProjectToZip(docs, blobs, this.cas);
-      return new Response(Buffer.from(zipBytes), {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/zip',
-          'Content-Disposition': `attachment; filename="${projectId}.zip"`,
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
-    });
-
-    app.post('/api/projects/:id/import.zip', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const role = this.resolveProjectRole(auth.claims, projectId);
-      if (!canEditRole(role ?? undefined)) return c.json({ error: 'Solo lectura' }, 403);
-
-      const zipBytes = new Uint8Array(await c.req.arrayBuffer());
-      if (zipBytes.byteLength === 0) {
-        return c.json({ error: 'El archivo ZIP está vacío' }, 400);
-      }
-      let imported;
-      try {
-        imported = await importProjectFromZip(zipBytes, this.cas);
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : 'ZIP inválido' }, 400);
-      }
-
-      const room = this.hub.getOrLoadRoom(projectId);
-      const filesMap = room.manifest.doc.getMap<ProjectManifestEntry>('files');
-      const now = Date.now();
-
-      // Indexar entradas existentes por ruta para evitar duplicados al importar ZIP
-      const existingByPath = new Map<string, ProjectManifestEntry>();
-      filesMap.forEach((entry) => {
-        existingByPath.set(entry.path, entry);
-      });
-
-      room.manifest.doc.transact(() => {
-        for (const [filePath, content] of Object.entries(imported.docs)) {
-          const prev = existingByPath.get(filePath);
-          const docId = prev?.kind === 'doc' && prev.docId ? prev.docId : `doc_${randomHex(6)}`;
-          if (prev && prev.fileId !== docId) {
-            filesMap.delete(prev.fileId);
-          }
-          filesMap.set(docId, {
-            fileId: docId,
-            path: filePath,
-            kind: 'doc',
-            docId,
-            updatedAt: now,
-          });
-          const doc = this.hub.getOrLoadDoc(projectId, docId);
-          doc.transact(() => {
-            const ytext = doc.getText('source');
-            if (ytext.length > 0) ytext.delete(0, ytext.length);
-            ytext.insert(0, content);
-          }, 'zip-import');
-        }
-        for (const [filePath, blobInfo] of Object.entries(imported.blobs)) {
-          const prev = existingByPath.get(filePath);
-          const fileId = prev?.kind === 'blob' ? prev.fileId : `blob_${randomHex(6)}`;
-          if (prev && prev.fileId !== fileId) {
-            filesMap.delete(prev.fileId);
-          }
-          filesMap.set(fileId, {
-            fileId,
-            path: filePath,
-            kind: 'blob',
-            blobHash: blobInfo.hash,
-            mimeType: blobInfo.mimeType,
-            size: blobInfo.size,
-            updatedAt: now,
-          });
-        }
-      }, 'zip-import');
-
-      if (imported.detectedMainFile) {
-        const curProj = this.store.getLocalProject(projectId);
-        this.store.upsertLocalProject({
-          id: projectId,
-          name: curProj?.name ?? projectId,
-          mainFile: imported.detectedMainFile,
-          compiler: curProj?.compiler ?? 'pdflatex',
-          updatedAt: now,
-        });
-      }
-
-      this.hub.flushDirty();
-      return c.json({
-        importedDocs: Object.keys(imported.docs).length,
-        importedBlobs: Object.keys(imported.blobs).length,
-        detectedMainFile: imported.detectedMainFile,
-        entries: this.hub.listManifestEntries(projectId),
-      });
-    });
-
-    // ─── COMPILACIÓN LATEX + DELEGACIÓN + SYNCTEX ────────────────────────────
-
-    app.post('/api/projects/:id/compile', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const role = this.resolveProjectRole(auth.claims, projectId);
-      if (!canEditRole(role ?? undefined)) return c.json({ error: 'VIEWER no puede compilar' }, 403);
-
-      const body = await c.req.json<Partial<CompileRequest>>().catch(() => ({} as Partial<CompileRequest>));
-      const localProj = this.store.getLocalProject(projectId);
-      const { docs, blobs } = this.hub.exportProjectFiles(projectId);
-
-      const mainFile =
-        body.mainFile?.trim() ||
-        localProj?.mainFile ||
-        (docs['main.tex'] !== undefined ? 'main.tex' : Object.keys(docs).find((p) => p.endsWith('.tex')) ?? 'main.tex');
-      const compiler: LatexCompiler = body.compiler ?? localProj?.compiler ?? 'pdflatex';
-
-      this.hub.broadcastRoomEvent(projectId, 'compile:started', {
-        mainFile,
-        compiler,
-        requestedBy: auth.claims.alias,
-      });
-
-      const isLocalhostRequest =
-        (c.req.header('host') ?? '').startsWith('localhost') ||
-        (c.req.header('host') ?? '').startsWith('127.0.0.1');
-
-      // Si somos REPLICA sin TeXLive y el Líder está disponible, reenviar la compilación al Líder
-      const leader = this.roleManager.getLeaderInfo();
-      if (
-        !this.hasTexlive &&
-        this.broker.getConnectedWorkerIds().length === 0 &&
-        this.roleManager.getRole() === 'REPLICA' &&
-        leader?.leaderUrl &&
-        leader.leaderNodeId !== this.config.nodeId
-      ) {
-        const fwd = await fetch(`${leader.leaderUrl}/api/projects/${encodeURIComponent(projectId)}/compile`, {
-          method: 'POST',
-          headers: {
-            Authorization: c.req.header('authorization')!,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ mainFile, compiler, forceFull: body.forceFull ?? false }),
-        });
-        const fwdResult = await fwd.json();
-        return c.json(fwdResult, fwd.status as 200);
-      }
-
-      const result = await this.broker.executeCompile({
-        projectId,
-        mainFile,
-        compiler,
-        forceFull: body.forceFull ?? false,
-        docs,
-        blobs,
-        preferLocalOwn: isLocalhostRequest && this.hasTexlive,
-        timeoutMs: this.config.compileTimeoutMs,
-      });
-
-      this.store.saveCompileResult(result);
-      this.hub.broadcastRoomEvent(projectId, 'compile:finished', result);
-      return c.json(result);
-    });
-
-    app.get('/api/projects/:id/compile/latest', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const latest = this.store.getLatestCompileResult(c.req.param('id'));
-      return c.json({ result: latest });
-    });
-
-    app.post('/api/projects/:id/synctex/forward', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const body = await c.req.json<{ file: string; line: number; column?: number; mainFile?: string }>();
-      const latest = this.store.getLatestCompileResult(projectId);
-      const mainFile = body.mainFile ?? latest?.mainFile ?? 'main.tex';
-      const boxes = await this.runner.synctexForward(
-        projectId,
-        mainFile,
-        body.file,
-        body.line,
-        body.column ?? 0,
-        latest?.synctexBlobHash
-      );
-      return c.json({ boxes });
-    });
-
-    app.post('/api/projects/:id/synctex/inverse', async (c) => {
-      const auth = await this.authenticateRequest(c.req.header('authorization'));
-      if (!auth.claims) return c.json({ error: 'No autorizado' }, 401);
-      const projectId = c.req.param('id');
-      const body = await c.req.json<{ page: number; x: number; y: number; mainFile?: string }>();
-      const latest = this.store.getLatestCompileResult(projectId);
-      const mainFile = body.mainFile ?? latest?.mainFile ?? 'main.tex';
-      const locations = await this.runner.synctexInverse(
-        projectId,
-        mainFile,
-        body.page,
-        body.x,
-        body.y,
-        latest?.synctexBlobHash
-      );
-      return c.json({ locations });
+    registerCompileRoutes(app, {
+      config: this.config,
+      hasTexlive: this.hasTexlive,
+      store: this.store,
+      hub: this.hub,
+      runner: this.runner,
+      broker: this.broker,
+      roleManager: this.roleManager,
+      auth: this.auth,
+      broadcastCompileResultToReplicas: (pid, res) =>
+        this.replicaHub.broadcastCompileResultToReplicas(pid, res),
+      broadcastSnapshotToReplicas: (pid, snap) =>
+        this.replicaHub.broadcastSnapshotToReplicas(pid, snap),
     });
 
     // ─── SERVICIO ESTÁTICO DE SPA PARA MODO LOCAL OFFLINE (localhost:3000) ───
-
     const webDist = this.resolveWebDistDir();
     if (webDist) {
       app.get('*', (c) => {
         const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
         const safeRel = reqPath.replace(/^\/+/, '');
         const candidate = path.resolve(webDist, safeRel);
+        const insideWebDist =
+          candidate === webDist || candidate.startsWith(webDist + path.sep);
         const target =
-          candidate.startsWith(webDist) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+          insideWebDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
             ? candidate
             : path.join(webDist, 'index.html');
 
@@ -637,11 +408,11 @@ export class TexMeshNodeServer {
       return;
     }
 
-    // 1. Conexión de navegador a una sala de proyecto: /ws/project/:projectId
+    // 1. Conexión de navegador a sala de proyecto: /ws/project/:projectId
     const projectMatch = url.pathname.match(/^\/ws\/project\/([^/]+)$/);
     if (projectMatch) {
       const projectId = decodeURIComponent(projectMatch[1]!);
-      const role = this.resolveProjectRole(claims, projectId);
+      const role = this.auth.resolveProjectRole(claims, projectId);
       if (!role) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
@@ -649,6 +420,7 @@ export class TexMeshNodeServer {
       }
 
       this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.wss!.emit('connection', ws, req);
         const client = this.hub.attachClient(projectId, {
           id: `cli_${randomHex(6)}`,
           ws,
@@ -664,7 +436,9 @@ export class TexMeshNodeServer {
             data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data as Buffer);
           try {
             this.hub.handleClientFrame(projectId, client, bytes);
-          } catch {}
+          } catch (err) {
+            logger.warn('ws', `Frame inválido en sala ${projectId}: ${formatErr(err)}`);
+          }
         });
 
         ws.on('close', () => this.hub.detachClient(projectId, client));
@@ -675,27 +449,32 @@ export class TexMeshNodeServer {
 
     // 2. Conexión de nodo Réplica hacia este Líder: /ws/replica
     if (url.pathname === '/ws/replica') {
-      if (!claims.canBeHost) {
+      const hostAllowed = await this.auth.verifyHostTokenNotRevoked(token, claims);
+      if (!hostAllowed) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
       }
       const replicaNodeId = url.searchParams.get('nodeId') ?? `rep_${randomHex(4)}`;
+      const allowedProjects = await this.replicaHub.fetchReplicableProjectSetForReplica(token);
       this.wss.handleUpgrade(req, socket, head, (ws) => {
-        this.attachReplicaSocket(replicaNodeId, claims, ws);
+        this.wss!.emit('connection', ws, req);
+        this.replicaHub.attachReplicaSocket(replicaNodeId, claims, token, allowedProjects, ws);
       });
       return;
     }
 
     // 3. Conexión de Compile Worker saliente hacia este Líder: /ws/worker
     if (url.pathname === '/ws/worker') {
-      if (!claims.canBeHost) {
+      const hostAllowed = await this.auth.verifyHostTokenNotRevoked(token, claims);
+      if (!hostAllowed) {
         socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
         socket.destroy();
         return;
       }
       const workerNodeId = url.searchParams.get('nodeId') ?? `wrk_${randomHex(4)}`;
       this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.wss!.emit('connection', ws, req);
         this.broker.attachWorkerSocket(workerNodeId, ws);
       });
       return;
@@ -703,79 +482,6 @@ export class TexMeshNodeServer {
 
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();
-  }
-
-  private attachReplicaSocket(replicaNodeId: string, claims: AuthJwtClaims, ws: WebSocket): void {
-    const attachedRooms = new Map<string, ReturnType<YjsHub['attachClient']>>();
-
-    const ensureRoomAttached = (projectId: string) => {
-      let handle = attachedRooms.get(projectId);
-      if (handle) return handle;
-      handle = this.hub.attachClient(projectId, {
-        id: `replica_${replicaNodeId}_${randomHex(4)}`,
-        ws,
-        userId: claims.sub,
-        email: claims.email,
-        alias: replicaNodeId,
-        role: 'OWNER',
-        isReplica: true,
-      });
-      attachedRooms.set(projectId, handle);
-      return handle;
-    };
-
-    ws.on('message', (data: Buffer | ArrayBuffer | Buffer[]) => {
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data as Buffer);
-      try {
-        const frame = decodeWireFrame(bytes);
-
-        if (frame.channel === WireChannel.REPLICA_SYNC && frame.subType === ReplicaSubType.HELLO) {
-          const { projectIds } = decodeJsonPayload<{ projectIds: string[] }>(frame.payload);
-          const allIds = new Set<string>([
-            ...this.store.listStoredProjectIds(),
-            ...(projectIds ?? []),
-          ]);
-          for (const pid of allIds) {
-            ensureRoomAttached(pid);
-          }
-          if (ws.readyState === 1) {
-            ws.send(
-              encodeWireFrame({
-                channel: WireChannel.REPLICA_SYNC,
-                subType: ReplicaSubType.PROJECT_LIST,
-                scope: this.config.nodeId,
-                payload: encodeJsonPayload({ projectIds: Array.from(allIds) }),
-              })
-            );
-          }
-          return;
-        }
-
-        if (frame.channel === WireChannel.MANIFEST_SYNC) {
-          const client = ensureRoomAttached(frame.scope);
-          this.hub.handleClientFrame(frame.scope, client, bytes);
-          return;
-        }
-
-        if (frame.channel === WireChannel.DOC_SYNC) {
-          const sep = frame.scope.indexOf('/');
-          if (sep === -1) return;
-          const projectId = frame.scope.slice(0, sep);
-          const client = ensureRoomAttached(projectId);
-          this.hub.handleClientFrame(projectId, client, bytes);
-          return;
-        }
-      } catch {}
-    });
-
-    const cleanup = () => {
-      for (const [pid, client] of attachedRooms.entries()) {
-        this.hub.detachClient(pid, client);
-      }
-      attachedRooms.clear();
-    };
-    ws.on('close', cleanup);
-    ws.on('error', cleanup);
   }
 }
 
@@ -792,8 +498,28 @@ function guessStaticMime(filePath: string): string {
       return 'image/svg+xml';
     case '.png':
       return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.gif':
+      return 'image/gif';
+    case '.webp':
+      return 'image/webp';
+    case '.ico':
+      return 'image/x-icon';
+    case '.woff2':
+      return 'font/woff2';
+    case '.woff':
+      return 'font/woff';
+    case '.ttf':
+      return 'font/ttf';
+    case '.otf':
+      return 'font/otf';
+    case '.pdf':
+      return 'application/pdf';
     case '.json':
-      return 'application/json';
+    case '.map':
+      return 'application/json; charset=utf-8';
     case '.wasm':
       return 'application/wasm';
     default:

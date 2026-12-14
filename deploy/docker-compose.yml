@@ -7,6 +7,9 @@ services:
       target: ${TEXMESH_DOCKER_TARGET:-texlive}
     container_name: texmesh-node
     restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
     ports:
       - "127.0.0.1:${PORT:-3000}:3000"
     volumes:
@@ -15,10 +18,11 @@ services:
       - PORT=3000
       - HOST=0.0.0.0
       - DATA_DIR=/data
-      - EDGE_URL=${EDGE_URL:?Define EDGE_URL en .env}
+      - EDGE_URL=${EDGE_URL:-https://edge.cocorium.online}
       - PUBLIC_URL=${PUBLIC_URL:-http://127.0.0.1:3000}
       - NODE_ID=${NODE_ID:-}
       - NODE_AUTH_TOKEN=${NODE_AUTH_TOKEN:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       - CAN_LEAD=${CAN_LEAD:-true}
       - SHARE_COMPILER=${SHARE_COMPILER:-true}
       - SANDBOX_DRIVER=${SANDBOX_DRIVER:-bwrap}
@@ -26,22 +30,59 @@ services:
       - COMPILE_TIMEOUT_MS=${COMPILE_TIMEOUT_MS:-60000}
       - HEARTBEAT_INTERVAL_MS=${HEARTBEAT_INTERVAL_MS:-20000}
       - LEADER_LEASE_TTL_MS=${LEADER_LEASE_TTL_MS:-60000}
+      - COMPILE_RETENTION_COUNT=${COMPILE_RETENTION_COUNT:-5}
+      - BLOB_GC_INTERVAL_MS=${BLOB_GC_INTERVAL_MS:-21600000}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 10s
     # Necesario para que Bubblewrap (bwrap) cree mount/net/pid namespaces aislados dentro del contenedor
     security_opt:
       - seccomp=unconfined
       - apparmor=unconfined
 
-  # Conecta este nodo al pool público bajo tu dominio sin abrir puertos en el router:
-  #   docker compose -f deploy/docker-compose.yml --profile tunnel up -d
+  # Perfil 1 (Recomendado para nuevos hosts / token remoto desde Dashboard -> Admin):
+  #   npm run docker:up:token
+  #   o: docker compose -f deploy/docker-compose.yml --profile tunnel up -d
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: texmesh-tunnel
     restart: unless-stopped
     profiles: ["tunnel"]
+    env_file:
+      - path: ../.env
+        required: false
     network_mode: "service:texmesh-node"
-    command: tunnel run --token ${CF_TUNNEL_TOKEN:?Define CF_TUNNEL_TOKEN en .env}
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN:-}
     depends_on:
-      - texmesh-node
+      texmesh-node:
+        condition: service_healthy
+
+  # Perfil 2 (Túnel nombrado local ya configurado en data/cloudflared.yml + ~/.cloudflared):
+  #   npm run docker:up
+  #   o: docker compose -f deploy/docker-compose.yml --profile tunnel-local up -d
+  cloudflared-local:
+    image: cloudflare/cloudflared:latest
+    container_name: texmesh-tunnel-local
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    restart: unless-stopped
+    profiles: ["tunnel-local"]
+    network_mode: "service:texmesh-node"
+    volumes:
+      - ../data/cloudflared.yml:/etc/cloudflared/config.yml:ro
+      - ${HOME}/.cloudflared:${HOME}/.cloudflared:ro
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run
+    depends_on:
+      texmesh-node:
+        condition: service_healthy
 
 volumes:
   texmesh-data:

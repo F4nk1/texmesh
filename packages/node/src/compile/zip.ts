@@ -157,6 +157,10 @@ export function exportProjectToZip(
   return zipSync(archive, { level: 6 });
 }
 
+export const MAX_ZIP_COMPRESSED_BYTES = 60 * 1024 * 1024; // 60 MiB
+export const MAX_ZIP_EXTRACTED_BYTES = 120 * 1024 * 1024; // 120 MiB
+export const MAX_ZIP_ENTRIES = 1200;
+
 export async function importProjectFromZip(
   zipBytes: Uint8Array,
   cas: CasBlobStore
@@ -165,15 +169,41 @@ export async function importProjectFromZip(
   blobs: Record<string, { hash: string; size: number; mimeType: string }>;
   detectedMainFile: string | null;
 }> {
+  if (zipBytes.byteLength > MAX_ZIP_COMPRESSED_BYTES) {
+    throw new Error(
+      `El archivo ZIP excede el límite máximo comprimido (${MAX_ZIP_COMPRESSED_BYTES} bytes)`
+    );
+  }
   let extracted: Record<string, Uint8Array>;
   try {
-    extracted = unzipSync(zipBytes);
+    extracted = unzipSync(zipBytes, {
+      filter(file) {
+        if (file.originalSize > MAX_ZIP_EXTRACTED_BYTES) {
+          throw new Error('Entrada en ZIP excede el tamaño descomprimido permitido');
+        }
+        return true;
+      },
+    });
   } catch (err) {
     throw new Error(
-      `El archivo ZIP está dañado o usa un formato no soportado: ${
+      `El archivo ZIP está dañado o excede los límites de seguridad: ${
         err instanceof Error ? err.message : 'formato inválido'
       }`
     );
+  }
+
+  const entries = Object.entries(extracted);
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`El archivo ZIP contiene demasiadas entradas (${entries.length} > ${MAX_ZIP_ENTRIES})`);
+  }
+  let totalExtracted = 0;
+  for (const [, data] of entries) {
+    totalExtracted += data.byteLength;
+    if (totalExtracted > MAX_ZIP_EXTRACTED_BYTES) {
+      throw new Error(
+        `El contenido descomprimido del ZIP excede el límite de seguridad (${MAX_ZIP_EXTRACTED_BYTES} bytes)`
+      );
+    }
   }
 
   const docs: Record<string, string> = {};

@@ -9,6 +9,10 @@ export type LatexCompiler = 'pdflatex' | 'xelatex' | 'lualatex';
 
 export type NodeRole = 'LEADER' | 'REPLICA' | 'OFFLINE';
 
+export type AuthTokenType = 'user_session' | 'project_access' | 'node_host' | 'worker_job';
+
+export type UiLocale = 'es' | 'en';
+
 export interface UserProfile {
   id: string;
   email: string;
@@ -18,13 +22,36 @@ export interface UserProfile {
   createdAt: number;
 }
 
+export interface ProjectTag {
+  id: string;
+  name: string;
+  color: string;
+  projectIds: string[];
+  createdAt: number;
+}
+
+export interface NodeHostTokenRecord {
+  id: string;
+  userId: string;
+  label: string;
+  createdAt: number;
+  expiresAt: number;
+  lastUsedAt: number | null;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
   ownerId: string;
+  ownerAlias?: string;
+  lastUpdatedBy?: string;
   mainFile: string;
   compiler: LatexCompiler;
   membersOnlyReplication: boolean;
+  archived?: boolean;
+  trashed?: boolean;
+  trashedAt?: number | null;
+  tagIds?: string[];
   role: PeerRole;
   createdAt: number;
   updatedAt: number;
@@ -56,6 +83,10 @@ export interface AuthJwtClaims {
   alias: string;
   isAdmin: boolean;
   canBeHost: boolean;
+  /** Tipo explícito de token para aislar sesiones de cuenta, acceso a proyecto, nodos host y jobs */
+  tokenType?: AuthTokenType;
+  /** Identificador único opcional (p. ej. para revocación de tokens de nodo) */
+  jti?: string;
   /** Mapa opcional de permisos de proyecto incluidos en tokens de proyecto */
   projects?: Record<string, PeerRole>;
   iat: number;
@@ -107,7 +138,7 @@ export interface HeartbeatResponse {
 export interface ProjectManifestEntry {
   fileId: string;
   path: string;
-  kind: 'doc' | 'blob';
+  kind: 'doc' | 'blob' | 'folder';
   docId?: string;
   blobHash?: string;
   mimeType?: string;
@@ -124,11 +155,13 @@ export interface CommentMessage {
   authorAlias: string;
   body: string;
   createdAt: number;
+  editedAt?: number;
 }
 
 export interface CommentThread {
   id: string;
   docId: string;
+  filePath?: string;
   anchorFromB64: string;
   anchorToB64: string;
   quotedText: string;
@@ -144,13 +177,22 @@ export interface SnapshotMeta {
   authorEmail: string;
   createdAt: number;
   fileCount: number;
+  auto?: boolean;
 }
 
 export interface SnapshotFileContent {
   path: string;
-  kind: 'doc' | 'blob';
+  kind: 'doc' | 'blob' | 'folder';
   content?: string;
   blobHash?: string;
+}
+
+export interface CompileOutputFile {
+  name: string;
+  path: string;
+  blobHash: string;
+  size: number;
+  mimeType: string;
 }
 
 export interface CompileRequest {
@@ -158,18 +200,23 @@ export interface CompileRequest {
   mainFile?: string;
   compiler?: LatexCompiler;
   forceFull?: boolean;
+  draft?: boolean;
+  stopOnFirstError?: boolean;
+  jobId?: string;
 }
 
 export interface CompileResult {
   jobId: string;
   projectId: string;
   status: 'success' | 'error';
+  stopped?: boolean;
   compiler: LatexCompiler;
   mainFile: string;
   executedOnNodeId: string;
   delegated: boolean;
   pdfBlobHash?: string;
   synctexBlobHash?: string;
+  outputFiles?: CompileOutputFile[];
   logText: string;
   logTruncated: boolean;
   durationMs: number;
@@ -196,6 +243,8 @@ export interface WorkerJobPayload {
   mainFile: string;
   compiler: LatexCompiler;
   forceFull: boolean;
+  draft?: boolean;
+  stopOnFirstError?: boolean;
   /** Documentos de texto (path -> contenido UTF-8) */
   docs: Record<string, string>;
   /** Mapa path -> sha256 para binarios requeridos */
@@ -209,8 +258,10 @@ export interface WorkerJobPayload {
 export interface WorkerJobResult {
   jobId: string;
   status: 'success' | 'error';
+  stopped?: boolean;
   pdfBlobHash?: string;
   synctexBlobHash?: string;
+  outputFiles?: CompileOutputFile[];
   logText: string;
   logTruncated: boolean;
   durationMs: number;

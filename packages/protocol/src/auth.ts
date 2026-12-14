@@ -3,7 +3,7 @@
  * 100% portables entre Node.js 22/24/26, Cloudflare Workers y navegadores modernos.
  */
 
-import type { AuthJwtClaims } from './types.js';
+import type { AuthJwtClaims, AuthTokenType } from './types.js';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -82,8 +82,11 @@ export async function signAuthJwt(
   options: { issuer?: string; ttlSeconds?: number } = {}
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
+  const resolvedType: AuthTokenType =
+    claims.tokenType ?? (claims.projects ? 'project_access' : 'user_session');
   const fullClaims: AuthJwtClaims = {
     ...claims,
+    tokenType: resolvedType,
     iat: now,
     exp: now + (options.ttlSeconds ?? 60 * 60 * 12),
     iss: options.issuer ?? 'texmesh-edge',
@@ -101,7 +104,12 @@ export async function signAuthJwt(
 export async function verifyAuthJwt(
   token: string,
   publicKey: CryptoKey,
-  options: { nowSeconds?: number } = {}
+  options: {
+    nowSeconds?: number;
+    clockSkewSeconds?: number;
+    expectedIssuer?: string | readonly string[];
+    allowedTokenTypes?: readonly AuthTokenType[];
+  } = {}
 ): Promise<AuthJwtClaims> {
   const parts = token.split('.');
   if (parts.length !== 3) {
@@ -127,11 +135,29 @@ export async function verifyAuthJwt(
 
   const claims = JSON.parse(textDecoder.decode(base64UrlToBytes(payloadB64))) as AuthJwtClaims;
   const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const skew = options.clockSkewSeconds ?? 30;
   if (typeof claims.exp !== 'number' || claims.exp <= now) {
     throw new Error('[TeXMesh Auth] JWT expirado');
   }
+  if (typeof claims.iat === 'number' && claims.iat > now + skew) {
+    throw new Error('[TeXMesh Auth] JWT emitido en el futuro');
+  }
   if (typeof claims.sub !== 'string' || typeof claims.email !== 'string') {
     throw new Error('[TeXMesh Auth] Claims obligatorios ausentes en JWT');
+  }
+  if (options.expectedIssuer !== undefined) {
+    const allowedIssuers = Array.isArray(options.expectedIssuer)
+      ? options.expectedIssuer
+      : [options.expectedIssuer];
+    if (typeof claims.iss !== 'string' || !allowedIssuers.includes(claims.iss)) {
+      throw new Error(`[TeXMesh Auth] Emisor JWT no autorizado: ${String(claims.iss)}`);
+    }
+  }
+  const effectiveType: AuthTokenType =
+    claims.tokenType ?? (claims.projects ? 'project_access' : 'user_session');
+  claims.tokenType = effectiveType;
+  if (options.allowedTokenTypes && !options.allowedTokenTypes.includes(effectiveType)) {
+    throw new Error(`[TeXMesh Auth] Tipo de token no permitido (${effectiveType})`);
   }
   return claims;
 }
@@ -173,7 +199,15 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const iterations = Number(parts[1]);
   const saltHex = parts[2]!;
   const expectedHex = parts[3]!;
-  if (!Number.isInteger(iterations) || iterations < 10_000) return false;
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < 10_000 ||
+    iterations > 100_000 ||
+    saltHex.length < 16 ||
+    saltHex.length % 2 !== 0
+  ) {
+    return false;
+  }
 
   const salt = new Uint8Array(saltHex.length / 2);
   for (let i = 0; i < salt.length; i++) {

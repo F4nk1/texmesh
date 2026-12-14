@@ -23,10 +23,17 @@ interface ConnectedWorker {
 }
 
 interface PendingRemoteJob {
+  projectId: string;
   workerNodeId: string;
   resolve: (res: WorkerJobResult) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface SlotWaiter {
+  projectId: string;
+  preferLocalOwn: boolean;
+  wake: () => void;
 }
 
 export class CompileBroker {
@@ -38,6 +45,8 @@ export class CompileBroker {
   private readonly workers = new Map<string, ConnectedWorker>();
   private readonly pendingJobs = new Map<string, PendingRemoteJob>();
   private readonly activeJobTokens = new Map<string, { projectId: string; expiresAt: number }>();
+  private readonly projectChains = new Map<string, Promise<unknown>>();
+  private readonly slotQueue: SlotWaiter[] = [];
   private localActiveJobs = 0;
 
   constructor(options: {
@@ -72,6 +81,27 @@ export class CompileBroker {
     return true;
   }
 
+  public stopProjectCompile(projectId: string): number {
+    let stoppedCount = this.runner.abortProjectCompiles(projectId);
+    for (const [jobId, pending] of this.pendingJobs.entries()) {
+      if (pending.projectId === projectId) {
+        const w = this.workers.get(pending.workerNodeId);
+        if (w && w.ws.readyState === 1) {
+          w.ws.send(
+            encodeWireFrame({
+              channel: WireChannel.WORKER_RPC,
+              subType: WorkerSubType.JOB_CANCEL,
+              scope: jobId,
+              payload: encodeJsonPayload({ jobId, projectId }),
+            })
+          );
+          stoppedCount++;
+        }
+      }
+    }
+    return stoppedCount;
+  }
+
   public attachWorkerSocket(nodeId: string, ws: WebSocket, maxJobs: number = 2): void {
     const existing = this.workers.get(nodeId);
     if (existing && existing.ws !== ws) {
@@ -88,9 +118,11 @@ export class CompileBroker {
       cachedProjects: new Set(),
     };
     this.workers.set(nodeId, worker);
+    this.notifySlotFreed();
 
     ws.on('message', (data: Buffer | ArrayBuffer | Buffer[]) => {
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data as Buffer);
+      const bytes =
+        data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data as Buffer);
       try {
         const frame = decodeWireFrame(bytes);
         if (frame.channel !== WireChannel.WORKER_RPC) return;
@@ -98,6 +130,7 @@ export class CompileBroker {
         if (frame.subType === WorkerSubType.REGISTER) {
           const info = decodeJsonPayload<{ maxJobs?: number }>(frame.payload);
           if (info.maxJobs) worker.maxJobs = Math.max(1, info.maxJobs);
+          this.notifySlotFreed();
           return;
         }
 
@@ -108,6 +141,7 @@ export class CompileBroker {
             clearTimeout(pending.timer);
             this.pendingJobs.delete(result.jobId);
             worker.activeJobs = Math.max(0, worker.activeJobs - 1);
+            this.notifySlotFreed();
             pending.resolve(result);
           }
         }
@@ -125,25 +159,119 @@ export class CompileBroker {
           pending.reject(new Error(`Compile Worker '${nodeId}' desconectado durante el trabajo`));
         }
       }
+      this.notifySlotFreed();
     };
 
     ws.on('close', cleanup);
     ws.on('error', cleanup);
   }
 
+  /**
+   * Serializa compilaciones de un mismo `projectId` (evitando corrupción sobre `work/<projectId>`)
+   * y encola FIFO cuando todos los slots locales/remotos están momentáneamente ocupados (FUN-06).
+   */
   public async executeCompile(input: {
+    jobId?: string;
     projectId: string;
     mainFile: string;
     compiler: LatexCompiler;
     forceFull: boolean;
+    draft?: boolean;
+    stopOnFirstError?: boolean;
     docs: Record<string, string>;
     blobs: Record<string, string>;
+    folders?: string[];
     preferLocalOwn: boolean;
     timeoutMs: number;
   }): Promise<CompileResult> {
-    const jobId = `job_${randomHex(8)}`;
+    const prevChain = this.projectChains.get(input.projectId) ?? Promise.resolve();
+    const taskPromise = prevChain
+      .catch(() => {})
+      .then(() => this.executeCompileQueued(input));
+    this.projectChains.set(input.projectId, taskPromise);
+    try {
+      return await taskPromise;
+    } finally {
+      if (this.projectChains.get(input.projectId) === taskPromise) {
+        this.projectChains.delete(input.projectId);
+      }
+    }
+  }
 
-    // 1. Si el nodo tiene TeXLive local y el usuario pide compilación propia (o no hay workers remotos)
+  private hasAnyCapableCompiler(): boolean {
+    if (this.selfHasTexlive()) return true;
+    for (const w of this.workers.values()) {
+      if (w.ws.readyState === 1) return true;
+    }
+    return false;
+  }
+
+  private notifySlotFreed(): void {
+    while (this.slotQueue.length > 0) {
+      const canLocal = this.selfHasTexlive() && this.localActiveJobs < this.maxLocalConcurrent;
+      const hasFreeWorker = Array.from(this.workers.values()).some(
+        (w) => w.ws.readyState === 1 && w.activeJobs < w.maxJobs
+      );
+      if (!canLocal && !hasFreeWorker && this.hasAnyCapableCompiler()) {
+        break;
+      }
+      const next = this.slotQueue.shift();
+      next?.wake();
+    }
+  }
+
+  private async waitForAvailableSlot(
+    projectId: string,
+    preferLocalOwn: boolean,
+    timeoutMs: number
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.hasAnyCapableCompiler()) {
+      const canRunLocal = this.selfHasTexlive() && this.localActiveJobs < this.maxLocalConcurrent;
+      const worker = this.selectWorker(projectId);
+      if (canRunLocal || worker) return;
+
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+
+      await new Promise<void>((resolve) => {
+        const waiter: SlotWaiter = {
+          projectId,
+          preferLocalOwn,
+          wake: () => {
+            clearTimeout(timer);
+            resolve();
+          },
+        };
+        const timer = setTimeout(() => {
+          const idx = this.slotQueue.indexOf(waiter);
+          if (idx !== -1) this.slotQueue.splice(idx, 1);
+          resolve();
+        }, rem);
+        timer.unref();
+        this.slotQueue.push(waiter);
+      });
+    }
+  }
+
+  private async executeCompileQueued(input: {
+    jobId?: string;
+    projectId: string;
+    mainFile: string;
+    compiler: LatexCompiler;
+    forceFull: boolean;
+    draft?: boolean;
+    stopOnFirstError?: boolean;
+    docs: Record<string, string>;
+    blobs: Record<string, string>;
+    folders?: string[];
+    preferLocalOwn: boolean;
+    timeoutMs: number;
+  }): Promise<CompileResult> {
+    const jobId = input.jobId || `job_${randomHex(8)}`;
+
+    await this.waitForAvailableSlot(input.projectId, input.preferLocalOwn, input.timeoutMs);
+
     const worker = this.selectWorker(input.projectId);
     const canRunLocal = this.selfHasTexlive() && this.localActiveJobs < this.maxLocalConcurrent;
 
@@ -151,24 +279,30 @@ export class CompileBroker {
       this.localActiveJobs++;
       try {
         const res = await this.runner.compile({
+          jobId,
           projectId: input.projectId,
           mainFile: input.mainFile,
           compiler: input.compiler,
           docs: input.docs,
           blobs: input.blobs,
+          folders: input.folders,
           forceFull: input.forceFull,
+          draft: input.draft,
+          stopOnFirstError: input.stopOnFirstError,
           isSharedJob: !input.preferLocalOwn,
         });
         return {
           jobId,
           projectId: input.projectId,
           status: res.status,
+          stopped: res.stopped,
           compiler: input.compiler,
           mainFile: input.mainFile,
           executedOnNodeId: this.selfNodeId,
           delegated: false,
           pdfBlobHash: res.pdfBlobHash,
           synctexBlobHash: res.synctexBlobHash,
+          outputFiles: res.outputFiles,
           logText: res.logText,
           logTruncated: res.logTruncated,
           durationMs: res.durationMs,
@@ -176,10 +310,10 @@ export class CompileBroker {
         };
       } finally {
         this.localActiveJobs = Math.max(0, this.localActiveJobs - 1);
+        this.notifySlotFreed();
       }
     }
 
-    // 2. Delegar a un Compile Worker conectado
     if (worker) {
       const jobToken = `jt_${randomHex(16)}`;
       this.activeJobTokens.set(jobToken, {
@@ -193,6 +327,8 @@ export class CompileBroker {
         mainFile: input.mainFile,
         compiler: input.compiler,
         forceFull: input.forceFull,
+        draft: input.draft,
+        stopOnFirstError: input.stopOnFirstError,
         docs: input.docs,
         blobs: input.blobs,
         leaderBaseUrl: this.getLeaderPublicUrl(),
@@ -206,12 +342,14 @@ export class CompileBroker {
           jobId,
           projectId: input.projectId,
           status: res.status,
+          stopped: res.stopped,
           compiler: input.compiler,
           mainFile: input.mainFile,
           executedOnNodeId: worker.nodeId,
           delegated: true,
           pdfBlobHash: res.pdfBlobHash,
           synctexBlobHash: res.synctexBlobHash,
+          outputFiles: res.outputFiles,
           logText: res.logText,
           logTruncated: res.logTruncated,
           durationMs: res.durationMs,
@@ -244,7 +382,6 @@ export class CompileBroker {
     );
     if (candidates.length === 0) return null;
 
-    // Priorizar afinidad de caché por projectId, luego menor carga activa
     candidates.sort((a, b) => {
       const aCached = a.cachedProjects.has(projectId) ? 0 : 1;
       const bCached = b.cachedProjects.has(projectId) ? 0 : 1;
@@ -264,11 +401,13 @@ export class CompileBroker {
       const timer = setTimeout(() => {
         this.pendingJobs.delete(payload.jobId);
         worker.activeJobs = Math.max(0, worker.activeJobs - 1);
+        this.notifySlotFreed();
         reject(new Error(`Timeout esperando resultado del Compile Worker '${worker.nodeId}'`));
       }, timeoutMs);
       timer.unref();
 
       this.pendingJobs.set(payload.jobId, {
+        projectId: payload.projectId,
         workerNodeId: worker.nodeId,
         resolve,
         reject,
@@ -287,6 +426,9 @@ export class CompileBroker {
   }
 
   public close(): void {
+    for (const waiter of this.slotQueue.splice(0)) {
+      waiter.wake();
+    }
     for (const pending of this.pendingJobs.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error('CompileBroker cerrado'));

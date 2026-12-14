@@ -61,11 +61,11 @@ Si quieres que el Worker cree túneles y subdominios `node-<alias>.tudominio.com
 Desde la raíz del repositorio (tráfico estático gratuito ilimitado + DNS/SSL automático):
 
 ```bash
-VITE_EDGE_URL=https://edge.cocorium.online npm run build -w @texmesh/web
+VITE_EDGE_URL=https://edge.tudominio.com npm run build -w @texmesh/web
 npx wrangler deploy --config packages/web/wrangler.toml
 ```
 
-Esto publica `packages/web/dist` y vincula automáticamente el dominio personalizado configurado en `packages/web/wrangler.toml` (`https://latex.cocorium.online`).
+Esto publica `packages/web/dist` y vincula automáticamente el dominio personalizado configurado en `packages/web/wrangler.toml` (`https://latex.tudominio.com`).
 
 ---
 
@@ -73,9 +73,9 @@ Esto publica `packages/web/dist` y vincula automáticamente el dominio personali
 
 1. Abre **`https://latex.tudominio.com`** y entra en **Registrarse**.
 2. El primer usuario registrado queda automáticamente como **Admin** (sin código).
-3. Desde el panel **Admin** del Dashboard:
-   - Genera códigos de registro (`reg_...`) para invitar a tus compañeros (límite por defecto: 50 personas).
-   - Copia tu **`NODE_AUTH_TOKEN`**.
+3. Desde el Dashboard:
+   - En **Administración**, genera códigos de registro (`reg_...`) para invitar a tus compañeros (límite por defecto: 50 personas) y gestiona permisos `isAdmin` / `canBeHost`.
+   - En **Hosts del clúster**, genera un **`NODE_AUTH_TOKEN`** revocable de larga duración (1 año) y copia el bloque `.env` listo para pegar.
 
 ---
 

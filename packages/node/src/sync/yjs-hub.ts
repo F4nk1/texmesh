@@ -1,10 +1,17 @@
 import * as Y from 'yjs';
-import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness';
+import * as decoding from 'lib0/decoding';
+import {
+  Awareness,
+  applyAwarenessUpdate,
+  encodeAwarenessUpdate,
+  removeAwarenessStates,
+} from 'y-protocols/awareness';
 import type { WebSocket } from 'ws';
 import {
   SyncSubType,
   WireChannel,
   canEditRole,
+  decodeJsonPayload,
   decodeWireFrame,
   encodeJsonPayload,
   encodeWireFrame,
@@ -19,6 +26,8 @@ import type { NodeStore, SnapshotRecord } from '../db/store.js';
 export const MANIFEST_DOC_ID = '__manifest__';
 const UPSTREAM_ORIGIN = 'upstream-leader';
 const INTERNAL_ORIGIN = 'internal-system';
+const ROOM_IDLE_EVICT_MS = 5 * 60_000;
+const AUTO_SNAPSHOT_MIN_INTERVAL_MS = 5 * 60_000;
 
 export interface RoomClient {
   id: string;
@@ -43,6 +52,7 @@ interface ActiveProjectRoom {
   docs: Map<string, ManagedDoc>;
   awareness: Awareness;
   clients: Set<RoomClient>;
+  lastActiveAt: number;
 }
 
 export type LocalMutationListener = (
@@ -56,6 +66,7 @@ const DEFAULT_MAIN_TEX = `\\documentclass[12pt]{article}
 \\usepackage[T1]{fontenc}
 \\usepackage{amsmath,amssymb}
 \\usepackage{graphicx}
+\\usepackage{hyperref}
 
 \\title{Nuevo Documento en TeXMesh}
 \\author{Equipo Colaborativo}
@@ -74,10 +85,28 @@ Bienvenido a \\textbf{TeXMesh}: edición colaborativa local-first con compilaci�
 
 \\section{Metodología}
 \\label{sec:metodologia}
-Referencia interna a la Sección~\\ref{sec:intro}.
+Referencia interna a la Sección~\\ref{sec:intro} y cita bibliográfica~\\cite{lamport1994}.
+
+\\bibliographystyle{plain}
+\\bibliography{references}
 
 \\end{document}
 `;
+
+function extractAwarenessClientIds(payload: Uint8Array): number[] {
+  const ids: number[] = [];
+  try {
+    const dec = decoding.createDecoder(payload);
+    const len = decoding.readVarUint(dec);
+    for (let i = 0; i < len; i++) {
+      const clientId = decoding.readVarUint(dec);
+      decoding.readVarUint(dec); // clock
+      decoding.readVarString(dec); // state JSON
+      ids.push(clientId);
+    }
+  } catch {}
+  return ids;
+}
 
 export class YjsHub {
   private readonly store: NodeStore;
@@ -88,7 +117,10 @@ export class YjsHub {
   constructor(store: NodeStore, options: { flushIntervalMs?: number } = {}) {
     this.store = store;
     const interval = options.flushIntervalMs ?? 1500;
-    this.flushTimer = setInterval(() => this.flushDirty(), interval);
+    this.flushTimer = setInterval(() => {
+      this.flushDirty();
+      this.evictIdleRooms();
+    }, interval);
     this.flushTimer.unref();
   }
 
@@ -99,7 +131,10 @@ export class YjsHub {
 
   public getOrLoadRoom(projectId: string): ActiveProjectRoom {
     let room = this.rooms.get(projectId);
-    if (room) return room;
+    if (room) {
+      room.lastActiveAt = Date.now();
+      return room;
+    }
 
     const manifestDoc = new Y.Doc();
     const persisted = this.store.getYjsState(projectId, MANIFEST_DOC_ID);
@@ -116,11 +151,13 @@ export class YjsHub {
       docs: new Map(),
       awareness,
       clients: new Set(),
+      lastActiveAt: Date.now(),
     };
 
     manifestDoc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === INTERNAL_ORIGIN) return;
       managedManifest.dirty = true;
+      room!.lastActiveAt = Date.now();
       this.broadcastFrame(
         room!,
         encodeWireFrame({
@@ -160,6 +197,7 @@ export class YjsHub {
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === INTERNAL_ORIGIN) return;
       managed.dirty = true;
+      room.lastActiveAt = Date.now();
       const scope = `${projectId}/${docId}`;
       const frame = encodeWireFrame({
         channel: WireChannel.DOC_SYNC,
@@ -185,14 +223,39 @@ export class YjsHub {
     return doc;
   }
 
-  public seedProjectIfEmpty(projectId: string, projectName?: string): void {
+  public seedProjectIfEmpty(
+    projectId: string,
+    projectName?: string,
+    customDocs?: Record<string, string>
+  ): void {
     const room = this.getOrLoadRoom(projectId);
     const filesMap = room.manifest.doc.getMap<ProjectManifestEntry>('files');
     if (filesMap.size > 0) return;
 
+    const now = Date.now();
+    if (customDocs && Object.keys(customDocs).length > 0) {
+      room.manifest.doc.transact(() => {
+        for (const [filePath, content] of Object.entries(customDocs)) {
+          const docId = `doc_${randomHex(6)}`;
+          filesMap.set(docId, {
+            fileId: docId,
+            path: filePath,
+            kind: 'doc',
+            docId,
+            updatedAt: now,
+          });
+          const doc = this.getOrLoadDoc(projectId, docId);
+          doc.transact(() => {
+            doc.getText('source').insert(0, content);
+          }, 'seed');
+        }
+      }, 'seed');
+      this.flushDirty();
+      return;
+    }
+
     const mainDocId = `doc_${randomHex(6)}`;
     const bibDocId = `doc_${randomHex(6)}`;
-    const now = Date.now();
 
     room.manifest.doc.transact(() => {
       filesMap.set(mainDocId, {
@@ -214,7 +277,9 @@ export class YjsHub {
     const mainDoc = this.getOrLoadDoc(projectId, mainDocId);
     const title = projectName ? projectName.replace(/[\\{}]/g, '') : 'Nuevo Documento en TeXMesh';
     mainDoc.transact(() => {
-      mainDoc.getText('source').insert(0, DEFAULT_MAIN_TEX.replace('Nuevo Documento en TeXMesh', title));
+      mainDoc
+        .getText('source')
+        .insert(0, DEFAULT_MAIN_TEX.replace('Nuevo Documento en TeXMesh', title));
     }, 'seed');
 
     const bibDoc = this.getOrLoadDoc(projectId, bibDocId);
@@ -228,7 +293,54 @@ export class YjsHub {
     this.flushDirty();
   }
 
-  public attachClient(projectId: string, client: Omit<RoomClient, 'openDocIds' | 'awarenessClientIds'>): RoomClient {
+  public copyProjectContents(sourceProjectId: string, targetProjectId: string): void {
+    const { docs, blobs, folders } = this.exportProjectFiles(sourceProjectId);
+    const targetRoom = this.getOrLoadRoom(targetProjectId);
+    const filesMap = targetRoom.manifest.doc.getMap<ProjectManifestEntry>('files');
+    const now = Date.now();
+
+    targetRoom.manifest.doc.transact(() => {
+      for (const folderPath of folders) {
+        const fid = `fld_${randomHex(6)}`;
+        filesMap.set(fid, {
+          fileId: fid,
+          path: folderPath,
+          kind: 'folder',
+          updatedAt: now,
+        });
+      }
+      for (const [filePath, content] of Object.entries(docs)) {
+        const docId = `doc_${randomHex(6)}`;
+        filesMap.set(docId, {
+          fileId: docId,
+          path: filePath,
+          kind: 'doc',
+          docId,
+          updatedAt: now,
+        });
+        const doc = this.getOrLoadDoc(targetProjectId, docId);
+        doc.transact(() => {
+          doc.getText('source').insert(0, content);
+        }, 'copy-project');
+      }
+      for (const [filePath, blobHash] of Object.entries(blobs)) {
+        const bid = `blob_${randomHex(6)}`;
+        filesMap.set(bid, {
+          fileId: bid,
+          path: filePath,
+          kind: 'blob',
+          blobHash,
+          updatedAt: now,
+        });
+      }
+    }, 'copy-project');
+    this.flushDirty();
+  }
+
+  public attachClient(
+    projectId: string,
+    client: Omit<RoomClient, 'openDocIds' | 'awarenessClientIds'>
+  ): RoomClient {
     const room = this.getOrLoadRoom(projectId);
     const fullClient: RoomClient = {
       ...client,
@@ -236,8 +348,8 @@ export class YjsHub {
       awarenessClientIds: new Set(),
     };
     room.clients.add(fullClient);
+    room.lastActiveAt = Date.now();
 
-    // Enviar SyncStep1 inicial del manifestDoc + Awareness actual
     safeSend(
       fullClient.ws,
       encodeWireFrame({
@@ -247,17 +359,20 @@ export class YjsHub {
         payload: Y.encodeStateVector(room.manifest.doc),
       })
     );
-    const awarenessClients = Array.from(room.awareness.getStates().keys());
-    if (awarenessClients.length > 0) {
-      safeSend(
-        fullClient.ws,
-        encodeWireFrame({
-          channel: WireChannel.AWARENESS,
-          subType: 0,
-          scope: projectId,
-          payload: encodeAwarenessUpdate(room.awareness, awarenessClients),
-        })
-      );
+
+    if (!fullClient.isReplica) {
+      const awarenessClients = Array.from(room.awareness.getStates().keys());
+      if (awarenessClients.length > 0) {
+        safeSend(
+          fullClient.ws,
+          encodeWireFrame({
+            channel: WireChannel.AWARENESS,
+            subType: 0,
+            scope: projectId,
+            payload: encodeAwarenessUpdate(room.awareness, awarenessClients),
+          })
+        );
+      }
     }
 
     return fullClient;
@@ -267,6 +382,7 @@ export class YjsHub {
     const room = this.rooms.get(projectId);
     if (!room) return;
     room.clients.delete(client);
+    room.lastActiveAt = Date.now();
     if (client.awarenessClientIds.size > 0) {
       const removed = Array.from(client.awarenessClientIds);
       removeAwarenessStates(room.awareness, removed, client.id);
@@ -279,7 +395,8 @@ export class YjsHub {
           scope: projectId,
           payload: update,
         }),
-        client.id
+        client.id,
+        true
       );
     }
     this.flushDirty();
@@ -314,7 +431,9 @@ export class YjsHub {
       }
 
       case WireChannel.DOC_SYNC: {
-        const docId = frame.scope.includes('/') ? frame.scope.split('/').slice(1).join('/') : frame.scope;
+        const docId = frame.scope.includes('/')
+          ? frame.scope.split('/').slice(1).join('/')
+          : frame.scope;
         if (!docId) return;
 
         if (frame.subType === SyncSubType.OPEN_DOC) {
@@ -376,17 +495,53 @@ export class YjsHub {
       }
 
       case WireChannel.AWARENESS: {
-        const before = new Set(room.awareness.getStates().keys());
+        if (client.isReplica) return;
+        const decodedIds = extractAwarenessClientIds(frame.payload);
         applyAwarenessUpdate(room.awareness, frame.payload, client.id);
-        for (const cid of room.awareness.getStates().keys()) {
-          if (!before.has(cid)) client.awarenessClientIds.add(cid);
+        for (const cid of decodedIds) {
+          if (room.awareness.getStates().has(cid)) {
+            client.awarenessClientIds.add(cid);
+          }
         }
-        this.broadcastFrame(room, raw, client.id);
+        this.broadcastFrame(room, raw, client.id, true);
         return;
       }
 
       case WireChannel.ROOM_EVENT: {
-        this.broadcastFrame(room, raw, client.id);
+        try {
+          const evt = decodeJsonPayload<{ topic?: string; payload?: unknown }>(frame.payload);
+          // Permitir a todos los miembros autenticados (incluidos VIEWER) enviar chat validado (LOG-07)
+          if (evt.topic === 'chat:send') {
+            const msgData = evt.payload as { body?: string; id?: string } | undefined;
+            const text = (msgData?.body ?? '').trim().slice(0, 4000);
+            if (!text) return;
+            room.manifest.doc.transact(() => {
+              room.manifest.doc.getArray('chat').push([
+                {
+                  id:
+                    typeof msgData?.id === 'string' && msgData.id.startsWith('chat_')
+                      ? msgData.id.slice(0, 32)
+                      : `chat_${randomHex(6)}`,
+                  authorId: client.userId,
+                  authorAlias: client.alias,
+                  body: text,
+                  createdAt: Date.now(),
+                },
+              ]);
+            }, 'chat-server');
+            return;
+          }
+
+          // Impedir falsificación de eventos reservados del servidor o por VIEWERs (SEC-08)
+          if (
+            !evt.topic ||
+            evt.topic.startsWith('compile:') ||
+            (!client.isReplica && !canEditRole(client.role))
+          ) {
+            return;
+          }
+          this.broadcastFrame(room, raw, client.id, true);
+        } catch {}
         return;
       }
 
@@ -419,7 +574,7 @@ export class YjsHub {
       scope: projectId,
       payload: encodeJsonPayload({ topic, payload }),
     });
-    this.broadcastFrame(room, frame);
+    this.broadcastFrame(room, frame, undefined, true);
   }
 
   public listManifestEntries(projectId: string): ProjectManifestEntry[] {
@@ -430,20 +585,28 @@ export class YjsHub {
 
   public listComments(projectId: string): CommentThread[] {
     const room = this.getOrLoadRoom(projectId);
+    const threadsMap = room.manifest.doc.getMap<CommentThread>('commentThreads');
+    if (threadsMap.size > 0) {
+      return Array.from(threadsMap.values()).sort((a, b) => a.createdAt - b.createdAt);
+    }
     return room.manifest.doc.getArray<CommentThread>('comments').toArray();
   }
 
   public exportProjectFiles(projectId: string): {
     docs: Record<string, string>;
     blobs: Record<string, string>;
+    folders: string[];
     entries: ProjectManifestEntry[];
   } {
     const entries = this.listManifestEntries(projectId);
     const docs: Record<string, string> = {};
     const blobs: Record<string, string> = {};
+    const folders: string[] = [];
 
     for (const entry of entries) {
-      if (entry.kind === 'blob' && entry.blobHash) {
+      if (entry.kind === 'folder') {
+        folders.push(entry.path);
+      } else if (entry.kind === 'blob' && entry.blobHash) {
         blobs[entry.path] = entry.blobHash;
       } else if (entry.kind === 'doc' && entry.docId) {
         const doc = this.getOrLoadDoc(projectId, entry.docId);
@@ -451,12 +614,20 @@ export class YjsHub {
       }
     }
 
-    return { docs, blobs, entries };
+    return { docs, blobs, folders, entries };
   }
 
-  public createSnapshot(projectId: string, label: string, authorEmail: string): SnapshotRecord {
-    const { docs, blobs } = this.exportProjectFiles(projectId);
+  public createSnapshot(
+    projectId: string,
+    label: string,
+    authorEmail: string,
+    auto: boolean = false
+  ): SnapshotRecord {
+    const { docs, blobs, folders } = this.exportProjectFiles(projectId);
     const files: SnapshotFileContent[] = [];
+    for (const f of folders) {
+      files.push({ path: f, kind: 'folder' });
+    }
     for (const [p, content] of Object.entries(docs)) {
       files.push({ path: p, kind: 'doc', content });
     }
@@ -466,14 +637,61 @@ export class YjsHub {
     const snap: SnapshotRecord = {
       id: `snap_${randomHex(6)}`,
       projectId,
-      label: label.trim() || `Snapshot ${new Date().toISOString().slice(0, 16)}`,
+      label:
+        label.trim() ||
+        (auto ? 'Auto-checkpoint' : `Version ${new Date().toISOString().slice(0, 16)}`),
       authorEmail,
       files,
-      fileCount: files.length,
+      fileCount: files.filter((f) => f.kind !== 'folder').length,
+      auto,
       createdAt: Date.now(),
     };
     this.store.saveSnapshot(snap);
     return snap;
+  }
+
+  public maybeCreateAutoSnapshot(projectId: string, authorEmail: string): SnapshotRecord | null {
+    const existing = this.store.listSnapshots(projectId, 1);
+    const latestMeta = existing[0];
+    if (latestMeta && Date.now() - latestMeta.createdAt < AUTO_SNAPSHOT_MIN_INTERVAL_MS) {
+      return null;
+    }
+    const { docs, blobs } = this.exportProjectFiles(projectId);
+    if (Object.keys(docs).length === 0 && Object.keys(blobs).length === 0) return null;
+
+    if (latestMeta) {
+      const latestFull = this.store.getSnapshot(projectId, latestMeta.id);
+      if (latestFull) {
+        const prevDocs = new Map<string, string>();
+        const prevBlobs = new Map<string, string>();
+        for (const f of latestFull.files) {
+          if (f.kind === 'doc') prevDocs.set(f.path, f.content ?? '');
+          else if (f.kind === 'blob' && f.blobHash) prevBlobs.set(f.path, f.blobHash);
+        }
+        let changed =
+          prevDocs.size !== Object.keys(docs).length ||
+          prevBlobs.size !== Object.keys(blobs).length;
+        if (!changed) {
+          for (const [p, c] of Object.entries(docs)) {
+            if (prevDocs.get(p) !== c) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (!changed) {
+          for (const [p, h] of Object.entries(blobs)) {
+            if (prevBlobs.get(p) !== h) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (!changed) return null;
+      }
+    }
+
+    return this.createSnapshot(projectId, 'Auto-checkpoint', authorEmail, true);
   }
 
   public restoreSnapshot(projectId: string, snapshotId: string): SnapshotRecord {
@@ -494,9 +712,19 @@ export class YjsHub {
     room.manifest.doc.transact(() => {
       for (const file of snap.files) {
         const existing = existingByPath.get(file.path);
-        if (file.kind === 'doc') {
-          const docId = existing?.kind === 'doc' && existing.docId ? existing.docId : `doc_${randomHex(6)}`;
-          const fileId = existing?.fileId ?? docId;
+        if (file.kind === 'folder') {
+          const fileId = existing?.kind === 'folder' ? existing.fileId : `fld_${randomHex(6)}`;
+          keepIds.add(fileId);
+          filesMap.set(fileId, {
+            fileId,
+            path: file.path,
+            kind: 'folder',
+            updatedAt: now,
+          });
+        } else if (file.kind === 'doc') {
+          const docId =
+            existing?.kind === 'doc' && existing.docId ? existing.docId : `doc_${randomHex(6)}`;
+          const fileId = existing?.kind === 'doc' ? existing.fileId : docId;
           keepIds.add(fileId);
           filesMap.set(fileId, {
             fileId,
@@ -508,11 +736,11 @@ export class YjsHub {
           const doc = this.getOrLoadDoc(projectId, docId);
           doc.transact(() => {
             const yText = doc.getText('source');
-            yText.delete(0, yText.length);
+            if (yText.length > 0) yText.delete(0, yText.length);
             if (file.content) yText.insert(0, file.content);
           }, 'snapshot-restore');
         } else if (file.kind === 'blob' && file.blobHash) {
-          const fileId = existing?.fileId ?? `blob_${randomHex(6)}`;
+          const fileId = existing?.kind === 'blob' ? existing.fileId : `blob_${randomHex(6)}`;
           keepIds.add(fileId);
           filesMap.set(fileId, {
             fileId,
@@ -533,6 +761,101 @@ export class YjsHub {
 
     this.flushDirty();
     return snap;
+  }
+
+  public restoreSnapshotFile(
+    projectId: string,
+    snapshotId: string,
+    targetPath: string
+  ): SnapshotFileContent {
+    const snap = this.store.getSnapshot(projectId, snapshotId);
+    if (!snap) {
+      throw new Error(`Snapshot no encontrado: ${snapshotId}`);
+    }
+    const file = snap.files.find((f) => f.path === targetPath);
+    if (!file) {
+      throw new Error(`Archivo '${targetPath}' no encontrado en el snapshot ${snapshotId}`);
+    }
+
+    const room = this.getOrLoadRoom(projectId);
+    const filesMap = room.manifest.doc.getMap<ProjectManifestEntry>('files');
+    let existing: ProjectManifestEntry | undefined;
+    for (const entry of filesMap.values()) {
+      if (entry.path === targetPath) {
+        existing = entry;
+        break;
+      }
+    }
+
+    const now = Date.now();
+    room.manifest.doc.transact(() => {
+      if (file.kind === 'doc') {
+        const docId =
+          existing?.kind === 'doc' && existing.docId ? existing.docId : `doc_${randomHex(6)}`;
+        if (existing && existing.fileId !== docId && existing.kind !== 'doc') {
+          filesMap.delete(existing.fileId);
+        }
+        const fileId = existing?.kind === 'doc' ? existing.fileId : docId;
+        filesMap.set(fileId, {
+          fileId,
+          path: file.path,
+          kind: 'doc',
+          docId,
+          updatedAt: now,
+        });
+        const doc = this.getOrLoadDoc(projectId, docId);
+        doc.transact(() => {
+          const yText = doc.getText('source');
+          if (yText.length > 0) yText.delete(0, yText.length);
+          if (file.content) yText.insert(0, file.content);
+        }, 'snapshot-restore-file');
+      } else if (file.kind === 'blob' && file.blobHash) {
+        if (existing && existing.kind !== 'blob') {
+          filesMap.delete(existing.fileId);
+        }
+        const fileId = existing?.kind === 'blob' ? existing.fileId : `blob_${randomHex(6)}`;
+        filesMap.set(fileId, {
+          fileId,
+          path: file.path,
+          kind: 'blob',
+          blobHash: file.blobHash,
+          updatedAt: now,
+        });
+      }
+    }, 'snapshot-restore-file');
+
+    this.flushDirty();
+    return file;
+  }
+
+  public purgeProjectRoom(projectId: string): void {
+    const room = this.rooms.get(projectId);
+    if (!room) return;
+    for (const client of room.clients) {
+      try {
+        client.ws.close(1001, 'project deleted');
+      } catch {}
+    }
+    room.awareness.destroy();
+    room.manifest.doc.destroy();
+    for (const d of room.docs.values()) {
+      d.doc.destroy();
+    }
+    this.rooms.delete(projectId);
+  }
+
+  private evictIdleRooms(): void {
+    const now = Date.now();
+    for (const [projectId, room] of this.rooms.entries()) {
+      if (room.clients.size === 0 && now - room.lastActiveAt > ROOM_IDLE_EVICT_MS) {
+        room.awareness.destroy();
+        room.manifest.doc.destroy();
+        for (const d of room.docs.values()) {
+          d.doc.destroy();
+        }
+        this.rooms.delete(projectId);
+      }
+    }
   }
 
   public flushDirty(): void {
@@ -580,9 +903,15 @@ export class YjsHub {
     this.rooms.clear();
   }
 
-  private broadcastFrame(room: ActiveProjectRoom, frame: Uint8Array, skipClientId?: string): void {
+  private broadcastFrame(
+    room: ActiveProjectRoom,
+    frame: Uint8Array,
+    skipClientId?: string,
+    skipReplicas: boolean = false
+  ): void {
     for (const client of room.clients) {
       if (client.id === skipClientId) continue;
+      if (skipReplicas && client.isReplica) continue;
       safeSend(client.ws, frame);
     }
   }

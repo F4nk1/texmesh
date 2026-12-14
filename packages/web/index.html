@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="es" data-theme="light" data-bs-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -16,6 +16,28 @@
     <meta property="og:image" content="/texmesh-banner.jpg" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/texmesh-icon.jpg" />
+    <script>
+      (function () {
+        try {
+          var rawPrefs = localStorage.getItem('texmesh_overleaf_prefs_v1');
+          var prefs = rawPrefs ? JSON.parse(rawPrefs) : {};
+          var themePref = prefs.overallTheme || 'system';
+          var isDark =
+            themePref === 'dark' ||
+            (themePref === 'system' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var html = document.documentElement;
+          html.setAttribute('data-theme', isDark ? 'default' : 'light');
+          html.setAttribute('data-bs-theme', isDark ? 'dark' : 'light');
+          var loc =
+            localStorage.getItem('texmesh_locale_v1') ||
+            prefs.locale ||
+            ((navigator.language || 'es').toLowerCase().indexOf('en') === 0 ? 'en' : 'es');
+          html.setAttribute('lang', loc === 'en' ? 'en' : 'es');
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

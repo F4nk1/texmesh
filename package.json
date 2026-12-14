@@ -19,7 +19,14 @@
     "dev:node": "npm run dev -w @texmesh/node",
     "dev:web": "npm run dev -w @texmesh/web",
     "start": "npm run start -w @texmesh/node",
-    "start:node": "npm run start -w @texmesh/node"
+    "start:node": "npm run start -w @texmesh/node",
+    "deploy:cloudflare": "bash scripts/deploy-cloudflare.sh",
+    "node:auth": "node scripts/node-auth.mjs",
+    "docker:up": "docker compose --env-file .env -f deploy/docker-compose.yml --profile tunnel-local up -d",
+    "docker:up:token": "docker compose --env-file .env -f deploy/docker-compose.yml --profile tunnel up -d",
+    "docker:down": "docker compose --env-file .env -f deploy/docker-compose.yml --profile tunnel --profile tunnel-local down",
+    "docker:logs": "docker compose --env-file .env -f deploy/docker-compose.yml --profile tunnel --profile tunnel-local logs -f --tail=100",
+    "docker:rebuild": "docker compose --env-file .env -f deploy/docker-compose.yml --profile tunnel-local up -d --build"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

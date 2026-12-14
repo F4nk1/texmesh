@@ -88,4 +88,26 @@ export class CasBlobStore {
     }
     return out;
   }
+
+  public statMtimeMs(hash: string): number | null {
+    if (!SHA256_REGEX.test(hash)) return null;
+    const target = this.getPath(hash);
+    try {
+      return fs.statSync(target).mtimeMs;
+    } catch {
+      return null;
+    }
+  }
+
+  public delete(hash: string): boolean {
+    if (!SHA256_REGEX.test(hash)) return false;
+    const target = this.getPath(hash);
+    try {
+      if (!fs.existsSync(target)) return false;
+      fs.unlinkSync(target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 }

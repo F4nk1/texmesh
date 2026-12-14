@@ -222,7 +222,7 @@ export default class BibLogParser {
         // try extract file, line-number and the 'real' message from lines like:
         //   BibTeX subsystem: /.../original.bib_123.utf8, line 8, syntax error: it's bad
         const lineMatch = newEntry.message.match(
-          /^BibTeX subsystem: \/.+\/(\w+\.\w+)_.+, line (\d+), (.+)$/
+          /^BibTeX subsystem: \/.+\/([^/\\]+?\.\w+)_.+, line (\d+), (.+)$/
         )
         if (lineMatch) {
           const [, fileName, lineNumber, realMessage] = lineMatch
@@ -243,15 +243,25 @@ export default class BibLogParser {
   }
 
   parse() {
-    const firstLine = this.lines[0]
-    if (firstLine.match(/^.*INFO - This is Biber.*$/)) {
+    const markerIdx = this.lines.findIndex((l) => l.includes('=== BibTeX / Biber Log (.blg) ==='))
+    if (markerIdx !== -1) {
+      this.lines = this.lines
+        .slice(markerIdx + 1)
+        .filter((l, idx) => idx > 0 || l.trim().length > 0)
+      this.text = this.lines.join('\n')
+    }
+    const firstNonEmpty = this.lines.find((l) => l.trim().length > 0) ?? ''
+    if (firstNonEmpty.match(/^.*INFO - This is Biber.*$/)) {
       return this.parseBiber()
-    } else if (firstLine.match(/^This is BibTeX, Version.+$/)) {
+    } else if (firstNonEmpty.match(/^This is BibTeX, Version.+$/)) {
       return this.parseBibtex()
-    } else {
-      throw new Error(
-        'BibLogParser Error: cannot determine whether text is biber or bibtex output'
-      )
+    }
+    return {
+      all: [] as BibLogEntry[],
+      errors: [] as BibLogEntry[],
+      warnings: [] as BibLogEntry[],
+      files: [] as BibLogEntry[],
+      typesetting: [] as BibLogEntry[],
     }
   }
 }

@@ -11,6 +11,7 @@ import {
   Begin,
   End,
   KnownEnvironment,
+  Environment,
   Csname,
   TrailingWhitespaceOnly,
   TrailingContent,
@@ -163,7 +164,9 @@ export const elementContext = new ContextTracker({
       : context
   },
   reduce(context, term) {
-    return term === KnownEnvironment && context ? context.parent : context
+    return (term === KnownEnvironment || term === Environment) && context
+      ? context.parent
+      : context
   },
   reuse(context, node, _stack, input) {
     const type = node.type.id

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  CompileOutputFile,
   CompileResult,
   LatexCompiler,
   SnapshotFileContent,
@@ -11,8 +12,10 @@ import type {
 export interface LocalProjectRecord {
   id: string;
   name: string;
+  ownerId?: string;
   mainFile: string;
   compiler: LatexCompiler;
+  membersOnlyReplication?: boolean;
   updatedAt: number;
 }
 
@@ -40,8 +43,10 @@ export class NodeStore {
       CREATE TABLE IF NOT EXISTS local_projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        owner_id TEXT DEFAULT NULL,
         main_file TEXT NOT NULL DEFAULT 'main.tex',
         compiler TEXT NOT NULL DEFAULT 'pdflatex',
+        members_only_replication INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
 
@@ -60,6 +65,7 @@ export class NodeStore {
         author_email TEXT NOT NULL,
         files_json TEXT NOT NULL,
         file_count INTEGER NOT NULL,
+        is_auto INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
 
@@ -69,12 +75,14 @@ export class NodeStore {
         job_id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
         status TEXT NOT NULL,
+        stopped INTEGER NOT NULL DEFAULT 0,
         compiler TEXT NOT NULL,
         main_file TEXT NOT NULL,
         executed_on_node_id TEXT NOT NULL,
         delegated INTEGER NOT NULL DEFAULT 0,
         pdf_blob_hash TEXT,
         synctex_blob_hash TEXT,
+        output_files_json TEXT DEFAULT NULL,
         log_text TEXT NOT NULL,
         log_truncated INTEGER NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL,
@@ -87,7 +95,30 @@ export class NodeStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS blob_uploads (
+        hash TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        uploader_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (hash, project_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_blob_uploads_project ON blob_uploads(project_id);
     `);
+
+    for (const alterSql of [
+      `ALTER TABLE local_projects ADD COLUMN owner_id TEXT DEFAULT NULL;`,
+      `ALTER TABLE local_projects ADD COLUMN members_only_replication INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE snapshots ADD COLUMN is_auto INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE compile_results ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE compile_results ADD COLUMN output_files_json TEXT DEFAULT NULL;`,
+    ]) {
+      try {
+        this.db.exec(alterSql);
+      } catch {
+        // Columna ya existente
+      }
+    }
   }
 
   // ─── KV METADATA ───────────────────────────────────────────────────────────
@@ -110,42 +141,82 @@ export class NodeStore {
   public upsertLocalProject(project: LocalProjectRecord): void {
     this.db
       .prepare(
-        `INSERT INTO local_projects (id, name, main_file, compiler, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO local_projects (id, name, owner_id, main_file, compiler, members_only_replication, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
+           owner_id = COALESCE(excluded.owner_id, local_projects.owner_id),
            main_file = excluded.main_file,
            compiler = excluded.compiler,
+           members_only_replication = CASE
+             WHEN excluded.members_only_replication IS NOT NULL THEN excluded.members_only_replication
+             ELSE local_projects.members_only_replication
+           END,
            updated_at = excluded.updated_at;`
       )
-      .run(project.id, project.name, project.mainFile, project.compiler, project.updatedAt);
+      .run(
+        project.id,
+        project.name,
+        project.ownerId ?? null,
+        project.mainFile,
+        project.compiler,
+        project.membersOnlyReplication ? 1 : 0,
+        project.updatedAt
+      );
   }
 
   public getLocalProject(id: string): LocalProjectRecord | null {
     const row = this.db
-      .prepare(`SELECT id, name, main_file, compiler, updated_at FROM local_projects WHERE id = ?;`)
+      .prepare(
+        `SELECT id, name, owner_id, main_file, compiler, members_only_replication, updated_at
+         FROM local_projects WHERE id = ?;`
+      )
       .get(id) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       id: String(row.id),
       name: String(row.name),
+      ownerId: row.owner_id ? String(row.owner_id) : undefined,
       mainFile: String(row.main_file),
       compiler: String(row.compiler) as LatexCompiler,
+      membersOnlyReplication: Number(row.members_only_replication ?? 0) === 1,
       updatedAt: Number(row.updated_at),
     };
   }
 
   public listLocalProjects(): LocalProjectRecord[] {
     const rows = this.db
-      .prepare(`SELECT id, name, main_file, compiler, updated_at FROM local_projects ORDER BY updated_at DESC;`)
+      .prepare(
+        `SELECT id, name, owner_id, main_file, compiler, members_only_replication, updated_at
+         FROM local_projects ORDER BY updated_at DESC;`
+      )
       .all() as Array<Record<string, unknown>>;
     return rows.map((row) => ({
       id: String(row.id),
       name: String(row.name),
+      ownerId: row.owner_id ? String(row.owner_id) : undefined,
       mainFile: String(row.main_file),
       compiler: String(row.compiler) as LatexCompiler,
+      membersOnlyReplication: Number(row.members_only_replication ?? 0) === 1,
       updatedAt: Number(row.updated_at),
     }));
+  }
+
+  public deleteLocalProject(projectId: string): void {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db.prepare(`DELETE FROM local_projects WHERE id = ?;`).run(projectId);
+      this.db.prepare(`DELETE FROM yjs_docs WHERE project_id = ?;`).run(projectId);
+      this.db.prepare(`DELETE FROM snapshots WHERE project_id = ?;`).run(projectId);
+      this.db.prepare(`DELETE FROM compile_results WHERE project_id = ?;`).run(projectId);
+      this.db.prepare(`DELETE FROM blob_uploads WHERE project_id = ?;`).run(projectId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {}
+      throw err;
+    }
   }
 
   // ─── DOCUMENTOS YJS ────────────────────────────────────────────────────────
@@ -170,7 +241,9 @@ export class NodeStore {
       .run(projectId, docId, state, Date.now());
   }
 
-  public saveYjsStatesBatch(items: Array<{ projectId: string; docId: string; state: Uint8Array }>): void {
+  public saveYjsStatesBatch(
+    items: Array<{ projectId: string; docId: string; state: Uint8Array }>
+  ): void {
     if (items.length === 0) return;
     const now = Date.now();
     const stmt = this.db.prepare(
@@ -213,8 +286,9 @@ export class NodeStore {
   public saveSnapshot(snap: SnapshotRecord): void {
     this.db
       .prepare(
-        `INSERT INTO snapshots (id, project_id, label, author_email, files_json, file_count, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?);`
+        `INSERT OR REPLACE INTO snapshots
+         (id, project_id, label, author_email, files_json, file_count, is_auto, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?);`
       )
       .run(
         snap.id,
@@ -223,14 +297,15 @@ export class NodeStore {
         snap.authorEmail,
         JSON.stringify(snap.files),
         snap.fileCount,
+        snap.auto ? 1 : 0,
         snap.createdAt
       );
   }
 
-  public listSnapshots(projectId: string, limit: number = 50): SnapshotMeta[] {
+  public listSnapshots(projectId: string, limit: number = 100): SnapshotMeta[] {
     const rows = this.db
       .prepare(
-        `SELECT id, project_id, label, author_email, file_count, created_at
+        `SELECT id, project_id, label, author_email, file_count, is_auto, created_at
          FROM snapshots WHERE project_id = ? ORDER BY created_at DESC LIMIT ?;`
       )
       .all(projectId, limit) as Array<Record<string, unknown>>;
@@ -240,14 +315,34 @@ export class NodeStore {
       label: String(r.label),
       authorEmail: String(r.author_email),
       fileCount: Number(r.file_count),
+      auto: Number(r.is_auto ?? 0) === 1,
       createdAt: Number(r.created_at),
+    }));
+  }
+
+  public listFullSnapshots(projectId: string, limit: number = 30): SnapshotRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, project_id, label, author_email, files_json, file_count, is_auto, created_at
+         FROM snapshots WHERE project_id = ? ORDER BY created_at DESC LIMIT ?;`
+      )
+      .all(projectId, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      projectId: String(row.project_id),
+      label: String(row.label),
+      authorEmail: String(row.author_email),
+      fileCount: Number(row.file_count),
+      auto: Number(row.is_auto ?? 0) === 1,
+      createdAt: Number(row.created_at),
+      files: JSON.parse(String(row.files_json)) as SnapshotFileContent[],
     }));
   }
 
   public getSnapshot(projectId: string, snapshotId: string): SnapshotRecord | null {
     const row = this.db
       .prepare(
-        `SELECT id, project_id, label, author_email, files_json, file_count, created_at
+        `SELECT id, project_id, label, author_email, files_json, file_count, is_auto, created_at
          FROM snapshots WHERE project_id = ? AND id = ?;`
       )
       .get(projectId, snapshotId) as Record<string, unknown> | undefined;
@@ -258,6 +353,7 @@ export class NodeStore {
       label: String(row.label),
       authorEmail: String(row.author_email),
       fileCount: Number(row.file_count),
+      auto: Number(row.is_auto ?? 0) === 1,
       createdAt: Number(row.created_at),
       files: JSON.parse(String(row.files_json)) as SnapshotFileContent[],
     };
@@ -265,29 +361,56 @@ export class NodeStore {
 
   // ─── RESULTADOS DE COMPILACIÓN ─────────────────────────────────────────────
 
-  public saveCompileResult(result: CompileResult): void {
+  public saveCompileResult(result: CompileResult, retentionCount: number = 5): void {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO compile_results
-         (job_id, project_id, status, compiler, main_file, executed_on_node_id, delegated,
-          pdf_blob_hash, synctex_blob_hash, log_text, log_truncated, duration_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
+         (job_id, project_id, status, stopped, compiler, main_file, executed_on_node_id, delegated,
+          pdf_blob_hash, synctex_blob_hash, output_files_json, log_text, log_truncated, duration_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`
       )
       .run(
         result.jobId,
         result.projectId,
         result.status,
+        result.stopped ? 1 : 0,
         result.compiler,
         result.mainFile,
         result.executedOnNodeId,
         result.delegated ? 1 : 0,
         result.pdfBlobHash ?? null,
         result.synctexBlobHash ?? null,
+        result.outputFiles ? JSON.stringify(result.outputFiles) : null,
         result.logText,
         result.logTruncated ? 1 : 0,
         result.durationMs,
         result.createdAt
       );
+    this.pruneOldCompileResults(result.projectId, retentionCount);
+  }
+
+  public pruneOldCompileResults(projectId: string, keepCount: number = 5): number {
+    const keep = Math.max(1, Math.floor(keepCount));
+    const res = this.db
+      .prepare(
+        `DELETE FROM compile_results
+         WHERE project_id = ?
+           AND job_id NOT IN (
+             SELECT job_id FROM compile_results
+             WHERE project_id = ?
+             ORDER BY created_at DESC
+             LIMIT ?
+           );`
+      )
+      .run(projectId, projectId, keep);
+    return Number(res.changes ?? 0);
+  }
+
+  public listCompileResultCount(projectId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM compile_results WHERE project_id = ?;`)
+      .get(projectId) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   public getLatestCompileResult(projectId: string): CompileResult | null {
@@ -297,21 +420,141 @@ export class NodeStore {
       )
       .get(projectId) as Record<string, unknown> | undefined;
     if (!row) return null;
+    let outputFiles: CompileOutputFile[] | undefined;
+    if (row.output_files_json) {
+      try {
+        outputFiles = JSON.parse(String(row.output_files_json)) as CompileOutputFile[];
+      } catch {}
+    }
     return {
       jobId: String(row.job_id),
       projectId: String(row.project_id),
       status: String(row.status) as 'success' | 'error',
+      stopped: Number(row.stopped ?? 0) === 1,
       compiler: String(row.compiler) as LatexCompiler,
       mainFile: String(row.main_file),
       executedOnNodeId: String(row.executed_on_node_id),
       delegated: Number(row.delegated) === 1,
       pdfBlobHash: row.pdf_blob_hash ? String(row.pdf_blob_hash) : undefined,
       synctexBlobHash: row.synctex_blob_hash ? String(row.synctex_blob_hash) : undefined,
+      outputFiles,
       logText: String(row.log_text),
       logTruncated: Number(row.log_truncated) === 1,
       durationMs: Number(row.duration_ms),
       createdAt: Number(row.created_at),
     };
+  }
+
+  // ─── REFERENCIAS DE BLOBS (PARA RBAC Y GC) ─────────────────────────────────
+
+  public recordBlobUpload(hash: string, projectId: string, uploaderId: string): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO blob_uploads (hash, project_id, uploader_id, created_at)
+         VALUES (?, ?, ?, ?);`
+      )
+      .run(hash, projectId, uploaderId, Date.now());
+  }
+
+  public isBlobUploadedForProject(projectId: string, hash: string): boolean {
+    const row = this.db
+      .prepare(`SELECT 1 AS ok FROM blob_uploads WHERE project_id = ? AND hash = ? LIMIT 1;`)
+      .get(projectId, hash) as { ok: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  public pruneDeletedBlobUploadRecords(deletedHashes: string[]): void {
+    if (deletedHashes.length === 0) return;
+    const stmt = this.db.prepare(`DELETE FROM blob_uploads WHERE hash = ?;`);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const h of deletedHashes) stmt.run(h);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {}
+      throw err;
+    }
+  }
+
+  public listReferencedBlobHashesForProject(projectId: string): Set<string> {
+    const hashes = new Set<string>();
+
+    const snapRows = this.db
+      .prepare(`SELECT files_json FROM snapshots WHERE project_id = ?;`)
+      .all(projectId) as Array<{ files_json: string }>;
+    for (const row of snapRows) {
+      try {
+        const files = JSON.parse(row.files_json) as SnapshotFileContent[];
+        for (const f of files) {
+          if (f.kind === 'blob' && f.blobHash) hashes.add(f.blobHash);
+        }
+      } catch {}
+    }
+
+    const compileRows = this.db
+      .prepare(
+        `SELECT pdf_blob_hash, synctex_blob_hash, output_files_json
+         FROM compile_results WHERE project_id = ?;`
+      )
+      .all(projectId) as Array<{
+      pdf_blob_hash: string | null;
+      synctex_blob_hash: string | null;
+      output_files_json: string | null;
+    }>;
+    for (const row of compileRows) {
+      if (row.pdf_blob_hash) hashes.add(row.pdf_blob_hash);
+      if (row.synctex_blob_hash) hashes.add(row.synctex_blob_hash);
+      if (row.output_files_json) {
+        try {
+          const files = JSON.parse(row.output_files_json) as CompileOutputFile[];
+          for (const f of files) {
+            if (f.blobHash) hashes.add(f.blobHash);
+          }
+        } catch {}
+      }
+    }
+
+    return hashes;
+  }
+
+  public listAllReferencedBlobHashes(): Set<string> {
+    const hashes = new Set<string>();
+
+    const snapRows = this.db.prepare(`SELECT files_json FROM snapshots;`).all() as Array<{
+      files_json: string;
+    }>;
+    for (const row of snapRows) {
+      try {
+        const files = JSON.parse(row.files_json) as SnapshotFileContent[];
+        for (const f of files) {
+          if (f.kind === 'blob' && f.blobHash) hashes.add(f.blobHash);
+        }
+      } catch {}
+    }
+
+    const compileRows = this.db
+      .prepare(`SELECT pdf_blob_hash, synctex_blob_hash, output_files_json FROM compile_results;`)
+      .all() as Array<{
+      pdf_blob_hash: string | null;
+      synctex_blob_hash: string | null;
+      output_files_json: string | null;
+    }>;
+    for (const row of compileRows) {
+      if (row.pdf_blob_hash) hashes.add(row.pdf_blob_hash);
+      if (row.synctex_blob_hash) hashes.add(row.synctex_blob_hash);
+      if (row.output_files_json) {
+        try {
+          const files = JSON.parse(row.output_files_json) as CompileOutputFile[];
+          for (const f of files) {
+            if (f.blobHash) hashes.add(f.blobHash);
+          }
+        } catch {}
+      }
+    }
+
+    return hashes;
   }
 
   public close(): void {

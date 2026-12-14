@@ -653,4 +653,364 @@ describe('@texmesh/node integration, sandbox, failover & delegation', () => {
     expect(replica.cas.has(leaderBlobHash)).toBe(true);
     expect(leader.cas.has(offlineBlobHash)).toBe(true);
   }, 20_000);
+
+  it('enforces strict per-project RBAC, blocks blob XSS, compiles subdirectory mainFile, runs pure-TS SyncTeX on lite Leader, and replicates new projects + snapshots + compile results live', async () => {
+    edge = await startLocalEdgeServer({ defaultLeaseTtlMs: 1400 });
+    const { token: ownerToken, project, projectToken } = await setupUserAndProject(edge.url);
+
+    // Registrar un segundo usuario NO miembro del proyecto (SEC-01)
+    const invRes = await fetch(`${edge.url}/api/admin/invites`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxUses: 2 }),
+    });
+    const { invite } = (await invRes.json()) as { invite: { code: string } };
+    const reg2 = await fetch(`${edge.url}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'outsider@texmesh.test',
+        password: 'password123',
+        alias: 'Outsider',
+        inviteCode: invite.code,
+      }),
+    });
+    const { token: outsiderToken } = (await reg2.json()) as { token: string };
+
+    const dirL = mkTempDir('texmesh-sec-l-');
+    const dirR = mkTempDir('texmesh-sec-r-');
+    tempDirs.push(dirL, dirR);
+
+    // Nodo A: Líder lite SIN TeXLive
+    const leader = new TexMeshNodeServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'http://127.0.0.1:0',
+      dataDir: dirL,
+      edgeUrl: edge.url,
+      authToken: ownerToken,
+      nodeId: 'lite-leader',
+      canLead: true,
+      shareCompiler: false,
+      forceHasTexlive: false,
+      heartbeatIntervalMs: 350,
+      leaderLeaseTtlMs: 1400,
+    });
+    servers.push(leader);
+    const { url: leaderUrl } = await leader.start();
+
+    // Nodo B: Réplica + Worker CON TeXLive ya conectada ANTES de crear proyecto nuevo (LOG-02)
+    const caps = detectLocalTexlive();
+    const replica = new TexMeshNodeServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'http://127.0.0.1:0',
+      dataDir: dirR,
+      edgeUrl: edge.url,
+      authToken: ownerToken,
+      nodeId: 'worker-replica',
+      canLead: true,
+      shareCompiler: true,
+      sandboxDriver: caps.hasBwrap ? 'bwrap' : 'local',
+      allowLocalFallbackForTests: !caps.hasBwrap && !caps.hasDocker,
+      forceHasTexlive: true,
+      heartbeatIntervalMs: 350,
+      leaderLeaseTtlMs: 1400,
+    });
+    servers.push(replica);
+    await replica.start();
+
+    await waitForCondition(
+      () =>
+        replica.replicaClient.isConnected() &&
+        leader.broker.getConnectedWorkerIds().includes('worker-replica')
+    );
+
+    // SEC-01: Outsider NO debe poder leer ni modificar el proyecto en el nodo
+    const forbiddenRead = await fetch(`${leaderUrl}/api/projects/${project.id}/files`, {
+      headers: { Authorization: `Bearer ${outsiderToken}` },
+    });
+    expect(forbiddenRead.status).toBe(403);
+
+    // SEC-06: Subir payload HTML y pedir ?mime=text/html -> debe forzarse attachment + nosniff
+    const xssPayload = new TextEncoder().encode('<script>alert(1)</script>');
+    const upXss = await fetch(`${leaderUrl}/api/blobs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projectToken}` },
+      body: Buffer.from(xssPayload),
+    });
+    const { hash: xssHash } = (await upXss.json()) as { hash: string };
+    const getXss = await fetch(`${leaderUrl}/api/blobs/${xssHash}?mime=text/html`, {
+      headers: { Authorization: `Bearer ${projectToken}` },
+    });
+    expect(getXss.headers.get('content-type')).toBe('application/octet-stream');
+    expect(getXss.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(getXss.headers.get('content-disposition')).toContain('attachment');
+
+    // FUN-05 + LOG-02: Seed proyecto con mainFile en subcarpeta `src/main.tex` mientras la Réplica ya estaba conectada
+    const seedSub = await fetch(`${leaderUrl}/api/projects/${project.id}/seed`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projectToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Subfolder Project',
+        mainFile: 'src/main.tex',
+        docs: {
+          'src/main.tex':
+            '\\documentclass{article}\n\\begin{document}\n\\section{Subfolder}\nHello from src/main.tex!\n\\end{document}\n',
+          'src/notes.tex': '% extra notes\n',
+        },
+      }),
+    });
+    expect(seedSub.status).toBe(200);
+
+    // Compilar `src/main.tex` (delegado al worker-replica) y verificar outputFiles (.log, .aux)
+    const compRes = await fetch(`${leaderUrl}/api/projects/${project.id}/compile`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projectToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mainFile: 'src/main.tex', compiler: 'pdflatex' }),
+    });
+    const compOut = (await compRes.json()) as CompileResult;
+    expect(compOut.status).toBe('success');
+    expect(compOut.outputFiles?.some((f) => f.name === 'output.log')).toBe(true);
+
+    // FUN-07: SyncTeX en Líder lite SIN synctex binario (usando parser pure-TS sobre .synctex.gz!)
+    const pureBoxes = (await import('../src/compile/runner.js')).querySynctexGzPure(
+      leader.cas.get(compOut.synctexBlobHash!)!,
+      { mode: 'forward', file: 'src/main.tex', line: 4 }
+    ).boxes;
+    expect(pureBoxes.length).toBeGreaterThan(0);
+
+    // Crear snapshot y luego modificar `src/notes.tex` para probar restore-file individual
+    const snapRes = await fetch(`${leaderUrl}/api/projects/${project.id}/snapshots`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projectToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'Subfolder v1' }),
+    });
+    const { snapshot } = (await snapRes.json()) as { snapshot: { id: string } };
+
+    // LOG-02 + LOG-04: Verificar que la Réplica recibió en vivo el proyecto nuevo, el snapshot y el compile_result
+    await waitForCondition(() => {
+      const repFiles = replica.hub.exportProjectFiles(project.id);
+      const repSnaps = replica.store.listSnapshots(project.id);
+      const repCompile = replica.store.getLatestCompileResult(project.id);
+      return (
+        Boolean(repFiles.docs['src/main.tex']) &&
+        repSnaps.some((s) => s.id === snapshot.id) &&
+        repCompile?.pdfBlobHash === compOut.pdfBlobHash &&
+        replica.cas.has(compOut.pdfBlobHash!)
+      );
+    }, 8000);
+
+    // Single-file restore desde snapshot
+    const notesEntry = leader.hub
+      .listManifestEntries(project.id)
+      .find((e) => e.path === 'src/notes.tex')!;
+    const notesDoc = leader.hub.getOrLoadDoc(project.id, notesEntry.docId!);
+    notesDoc.getText('source').insert(0, 'MODIFIED ');
+    expect(leader.hub.exportProjectFiles(project.id).docs['src/notes.tex']).toContain('MODIFIED');
+
+    const restoreOne = await fetch(
+      `${leaderUrl}/api/projects/${project.id}/snapshots/${snapshot.id}/restore-file`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${projectToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'src/notes.tex' }),
+      }
+    );
+    expect(restoreOne.status).toBe(200);
+    expect(leader.hub.exportProjectFiles(project.id).docs['src/notes.tex']).toBe('% extra notes\n');
+  }, 45_000);
+
+  it('hardens security & ops: blocks duplicate IDOR, enforces blob RBAC, runs CAS GC, prunes compile history, exposes heartbeat errors, and syncs offline projects to Edge', async () => {
+    edge = await startLocalEdgeServer({ defaultLeaseTtlMs: 10_000 });
+    const { token: ownerToken, project: projA, projectToken: projAToken } = await setupUserAndProject(edge.url);
+
+    // Crear segundo usuario (viewer / outsider) con su propio proyecto B
+    const inv = await fetch(`${edge.url}/api/admin/invites`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxUses: 2 }),
+    });
+    const { invite } = (await inv.json()) as { invite: { code: string } };
+    const regB = await fetch(`${edge.url}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'viewer@texmesh.test',
+        password: 'password123',
+        alias: 'Viewer',
+        inviteCode: invite.code,
+      }),
+    });
+    const { token: viewerSessionToken } = (await regB.json()) as { token: string };
+
+    // Invitar al segundo usuario como VIEWER de projA
+    const pinv = await fetch(`${edge.url}/api/projects/${projA.id}/invites`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: 'VIEWER' }),
+    });
+    const { invite: projInvite } = (await pinv.json()) as { invite: { code: string } };
+    await fetch(`${edge.url}/api/projects/invites/${projInvite.code}/accept`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerSessionToken}` },
+    });
+    const viewerPtRes = await fetch(`${edge.url}/api/projects/${projA.id}/token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerSessionToken}` },
+    });
+    const { token: viewerProjectToken } = (await viewerPtRes.json()) as { token: string };
+
+    // Crear un proyecto B solo del Owner (el viewer NO tiene acceso)
+    const projBRes = await fetch(`${edge.url}/api/projects`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Proyecto Secreto B' }),
+    });
+    const { project: projB } = (await projBRes.json()) as { project: { id: string } };
+    const projBTokenRes = await fetch(`${edge.url}/api/projects/${projB.id}/token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    const { token: projBToken } = (await projBTokenRes.json()) as { token: string };
+
+    const dir = mkTempDir('texmesh-hardening-');
+    tempDirs.push(dir);
+    const node = new TexMeshNodeServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'http://127.0.0.1:0',
+      dataDir: dir,
+      edgeUrl: edge.url,
+      authToken: ownerToken,
+      nodeId: 'node-hardening',
+      canLead: true,
+      shareCompiler: false,
+      forceHasTexlive: false,
+      blobGcIntervalMs: 0,
+      compileRetentionCount: 5,
+    });
+    servers.push(node);
+    const { url } = await node.start();
+
+    await fetch(`${url}/api/projects/${projA.id}/seed`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projAToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Proyecto A' }),
+    });
+    await fetch(`${url}/api/projects/${projB.id}/seed`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projBToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Proyecto Secreto B' }),
+    });
+
+    // 1. Bug #1 (IDOR): Viewer intenta sobrescribir projB omitiendo targetProjectToken -> 403
+    const idorRes = await fetch(`${url}/api/projects/${projA.id}/duplicate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerProjectToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetProjectId: projB.id }),
+    });
+    expect(idorRes.status).toBe(403);
+
+    // 2. Bug #2 (Blob RBAC): Viewer NO puede subir blobs (403)
+    const viewerUpload = await fetch(`${url}/api/blobs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${viewerProjectToken}` },
+      body: Buffer.from('viewer-dos-attempt'),
+    });
+    expect(viewerUpload.status).toBe(403);
+
+    // Owner sube blob al proyecto secreto B -> viewer (solo en projA) NO puede leerlo (403)
+    const secretUpload = await fetch(`${url}/api/blobs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${projBToken}` },
+      body: Buffer.from('SECRET-PROJECT-B-BLOB'),
+    });
+    expect(secretUpload.status).toBe(201);
+    const { hash: secretHash } = (await secretUpload.json()) as { hash: string };
+
+    const crossProjectRead = await fetch(`${url}/api/blobs/${secretHash}`, {
+      headers: { Authorization: `Bearer ${viewerProjectToken}` },
+    });
+    expect(crossProjectRead.status).toBe(403);
+
+    const legitRead = await fetch(`${url}/api/blobs/${secretHash}`, {
+      headers: { Authorization: `Bearer ${projBToken}` },
+    });
+    expect(legitRead.status).toBe(200);
+
+    // 3. Bug #9 (CAS GC + Compile Retention):
+    // Guardar 8 resultados de compilación -> SQLite debe retener solo los 5 más recientes
+    const keptPdfHash = await node.cas.put(new TextEncoder().encode('%PDF-kept'));
+    const orphanHash = await node.cas.put(new TextEncoder().encode('ORPHAN-UNREFERENCED-BLOB'));
+    for (let i = 1; i <= 8; i++) {
+      node.store.saveCompileResult(
+        {
+          jobId: `job_${i}`,
+          projectId: projA.id,
+          status: 'success',
+          compiler: 'pdflatex',
+          mainFile: 'main.tex',
+          executedOnNodeId: 'node-hardening',
+          delegated: false,
+          pdfBlobHash: i === 8 ? keptPdfHash : undefined,
+          logText: `log ${i}`,
+          logTruncated: false,
+          durationMs: 100,
+          createdAt: 1000 + i * 10,
+        },
+        5
+      );
+    }
+    expect(node.store.listCompileResultCount(projA.id)).toBe(5);
+
+    const gcRes = node.runBlobGc(0);
+    expect(gcRes.deleted).toBeGreaterThanOrEqual(1);
+    expect(node.cas.has(orphanHash)).toBe(false);
+    expect(node.cas.has(keptPdfHash)).toBe(true);
+
+    // 4. Bug #8 (Offline project sync-to-edge):
+    const localCreate = await fetch(`${url}/api/local/projects`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Borrador Offline' }),
+    });
+    expect(localCreate.status).toBe(201);
+    const { project: localProj } = (await localCreate.json()) as { project: { id: string } };
+    expect(localProj.id).toMatch(/^proj_local_/);
+
+    const syncRes = await fetch(
+      `${url}/api/local/projects/${encodeURIComponent(localProj.id)}/sync-to-edge`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }
+    );
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as { synced: boolean; project: { id: string } };
+    expect(syncBody.synced).toBe(true);
+    expect(syncBody.project.id).toBe(localProj.id);
+
+    // 5. Bug #6 (Heartbeat error observable en /health y /api/node/status):
+    const dirNoAuth = mkTempDir('texmesh-noauth-');
+    tempDirs.push(dirNoAuth);
+    const offlineNode = new TexMeshNodeServer({
+      port: 0,
+      host: '127.0.0.1',
+      publicUrl: 'http://127.0.0.1:0',
+      dataDir: dirNoAuth,
+      edgeUrl: edge.url,
+      authToken: '',
+      nodeId: 'node-no-auth',
+      forceHasTexlive: false,
+      blobGcIntervalMs: 0,
+    });
+    servers.push(offlineNode);
+    const { url: offlineUrl } = await offlineNode.start();
+
+    const statusRes = await fetch(`${offlineUrl}/api/node/status`);
+    const statusJson = (await statusRes.json()) as { role: string; lastHeartbeatError: string | null };
+    expect(statusJson.role).toBe('OFFLINE');
+    expect(statusJson.lastHeartbeatError).toContain('NODE_AUTH_TOKEN');
+  });
 });
